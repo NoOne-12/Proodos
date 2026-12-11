@@ -9,6 +9,7 @@ import goalRoutes from './goal.routes';
 import statisticsRoutes from './statistics.routes';
 import searchRoutes from './search.routes';
 import notificationRoutes from './notification.routes';
+import aiRoutes from '../modules/ai/ai.routes';
 
 const router = Router();
 
@@ -22,6 +23,7 @@ router.use('/goals', goalRoutes);
 router.use('/statistics', statisticsRoutes);
 router.use('/search', searchRoutes);
 router.use('/notifications', notificationRoutes);
+router.use('/ai', aiRoutes);
 
 router.get('/health', (_req: Request, res: Response) => {
   res.json({ success: true, message: 'API is running' });
