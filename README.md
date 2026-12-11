@@ -53,9 +53,13 @@ The database uses PostgreSQL, managed via Prisma ORM.
 ### Roadmaps
 - `GET /api/roadmaps` - List roadmaps
 - `GET /api/roadmaps/:id` - Get roadmap with nested categories & skills
-- `POST /api/roadmaps` - Create roadmap
+- `POST /api/roadmaps` - Create roadmap (optionally with nested `categories` and `skills` in a single database transaction)
 - `PUT /api/roadmaps/:id` - Edit roadmap
 - `DELETE /api/roadmaps/:id` - Delete roadmap
+
+### Proodos AI (Roadmap Generator)
+- `POST /api/ai/roadmaps/generate` - Generate an editable, unsaved roadmap draft from natural-language goals
+- `POST /api/ai/roadmaps/improve` - Refine an existing roadmap draft based on user instructions (without saving to the database)
 
 ### Categories
 - `POST /api/categories` - Create category
@@ -92,6 +96,12 @@ PORT=3001
 CLIENT_URL="http://localhost:5173"
 JWT_SECRET="your_secret_key"
 NODE_ENV="development"
+
+# Proodos AI Configuration (optional unless using AI Roadmap Generator)
+AI_PROVIDER="openai"          # Supported: openai | gemini
+AI_API_KEY="your_provider_api_key"
+AI_MODEL=""                   # Optional override (defaults: gpt-4o-mini or gemini-3.5-flash-lite)
+AI_RATE_LIMIT_MAX="20"        # Max AI requests per 15-minute window per user
 ```
 
 ## 6. How to Run Locally
@@ -150,3 +160,24 @@ npm run test
 - **Complex Streaks**: The streak calculation is functional but naive for massive datasets; a cron job or materialized view could optimize this.
 - **Pagination**: The learning history API limits to 50 records. Proper cursor-based pagination should be added for production scale.
 - **Goals Module**: The backend schema supports Goals, but API endpoints for them can be built out following the pattern used for Roadmaps.
+
+## 11. Proodos AI — Roadmap Generator (Phase 1)
+
+### Architecture
+The AI module (`server/src/modules/ai/`) uses a provider-independent architecture so business logic is decoupled from any single LLM vendor:
+- **`AIProvider` (`providers/ai.provider.ts`)**: Shared interface implemented by `OpenAIProvider` (`providers/openai.provider.ts`) and `GeminiProvider` (`providers/gemini.provider.ts`).
+- **`createAIProvider()` (`providers/provider.factory.ts`)**: Selects the provider from `AI_PROVIDER`, `AI_API_KEY`, and `AI_MODEL` environment variables.
+- **`RoadmapGeneratorService` (`services/roadmap-generator.ts`)**: Orchestrates prompt generation, structured JSON parsing, Zod validation, and 1-based sequential order normalization.
+- **`prompts/roadmap.prompt.ts`**: Builds system/user prompts for generation and refinement without including user PII.
+
+### Generation & Approval Workflow
+1. User clicks **Generate with AI** on the Roadmaps page and describes their learning goal, current knowledge, timeline, and study time.
+2. Frontend calls `POST /api/ai/roadmaps/generate`, which returns an unsaved `AIRoadmapDraft`.
+3. User reviews and edits the draft in the preview modal (title, description, daily target, milestones, expected outcomes, categories, skills, and ordering) or requests AI refinements via `POST /api/ai/roadmaps/improve`.
+4. Only when the user clicks **Approve and Create Roadmap** does the frontend call `POST /api/roadmaps`, persisting the roadmap, categories, and skills atomically inside a Prisma `$transaction`. Discarding a draft leaves the database untouched.
+
+### Validation & Security
+- **Input & Output Validation**: All incoming requests and AI responses are validated with Zod (`ai.validator.ts`), preventing missing fields, oversized payloads, duplicate category/skill names, invalid durations, and malformed JSON.
+- **Authorization & Ownership**: All AI routes require `requireAuth` (JWT cookie or Bearer token). Ownership (`userId`) is always derived from the authenticated session, never from request bodies or AI output.
+- **Rate Limiting**: AI endpoints are protected by a per-user sliding-window rate limiter (`server/src/middleware/rateLimit.ts`).
+- **Secret Isolation**: `AI_API_KEY` is read strictly on the backend and never exposed to the client.
