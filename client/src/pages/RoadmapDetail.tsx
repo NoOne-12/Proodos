@@ -280,7 +280,7 @@ const RoadmapDetail: React.FC = () => {
               {roadmap.title}
             </h1>
             {roadmap.description && (
-              <p className="text-xs sm:text-sm text-[var(--text-muted)] max-w-2xl">
+              <p className="text-xs sm:text-sm text-[var(--text-muted)] max-w-2xl whitespace-pre-line">
                 {roadmap.description}
               </p>
             )}
