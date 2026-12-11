@@ -7,12 +7,14 @@ import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/Card'
 import { Button } from '../components/ui/Button';
 import { Modal } from '../components/ui/Modal';
 import { Input } from '../components/ui/Input';
+import { AIRoadmapGeneratorModal } from '../components/roadmaps/AIRoadmapGeneratorModal';
 
 const RoadmapsList: React.FC = () => {
   const navigate = useNavigate();
   const [roadmaps, setRoadmaps] = useState<Roadmap[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [aiModalOpen, setAiModalOpen] = useState(false);
 
   // Create / Edit modal state
   const [modalOpen, setModalOpen] = useState(false);
@@ -113,10 +115,20 @@ const RoadmapsList: React.FC = () => {
             Organize competencies, milestones, and master skills step-by-step.
           </p>
         </div>
-        <Button onClick={openCreateModal} className="flex items-center gap-2">
-          <Plus className="w-4 h-4" />
-          Create New Roadmap
-        </Button>
+        <div className="flex flex-wrap items-center gap-3">
+          <Button
+            variant="secondary"
+            onClick={() => setAiModalOpen(true)}
+            className="flex items-center gap-2"
+          >
+            <Sparkles className="w-4 h-4" />
+            Generate with AI
+          </Button>
+          <Button onClick={openCreateModal} className="flex items-center gap-2">
+            <Plus className="w-4 h-4" />
+            Create New Roadmap
+          </Button>
+        </div>
       </div>
 
       {loading ? (
@@ -137,9 +149,15 @@ const RoadmapsList: React.FC = () => {
           <p className="text-xs text-[var(--text-muted)] mt-1 max-w-md mx-auto">
             Design your structured learning paths. Define what you want to master, break it into categories, and track every skill.
           </p>
-          <Button onClick={openCreateModal} className="mt-6">
-            Create Your First Roadmap
-          </Button>
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <Button variant="secondary" onClick={() => setAiModalOpen(true)} className="flex items-center gap-2">
+              <Sparkles className="w-4 h-4" />
+              Generate with AI
+            </Button>
+            <Button onClick={openCreateModal}>
+              Create Your First Roadmap
+            </Button>
+          </div>
         </div>
       ) : (
         <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
@@ -276,6 +294,15 @@ const RoadmapsList: React.FC = () => {
           </div>
         </form>
       </Modal>
+
+      <AIRoadmapGeneratorModal
+        isOpen={aiModalOpen}
+        onClose={() => setAiModalOpen(false)}
+        onCreated={(created) => {
+          setAiModalOpen(false);
+          navigate(`/roadmaps/${created.id}`);
+        }}
+      />
     </div>
   );
 };
