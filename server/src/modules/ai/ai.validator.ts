@@ -94,3 +94,46 @@ export const improveRoadmapInputSchema = z.object({
     .min(3, 'Please provide improvement instructions (at least 3 characters)')
     .max(1500, 'Improvement instructions are too long (max 1500 characters)'),
 });
+
+export const conversationIdParamSchema = z.object({
+  id: z.string().uuid('Invalid conversation ID'),
+});
+
+export const createConversationSchema = z.object({
+  title: z
+    .string()
+    .trim()
+    .min(1, 'Conversation title cannot be empty')
+    .max(120, 'Conversation title is too long (max 120 characters)')
+    .optional(),
+  roadmapId: z.string().uuid('Invalid roadmap ID').optional().nullable(),
+});
+
+export const updateConversationSchema = z
+  .object({
+    title: z
+      .string()
+      .trim()
+      .min(1, 'Conversation title cannot be empty')
+      .max(120, 'Conversation title is too long (max 120 characters)')
+      .optional(),
+    roadmapId: z.string().uuid('Invalid roadmap ID').optional().nullable(),
+  })
+  .refine((data) => data.title !== undefined || data.roadmapId !== undefined, {
+    message: 'At least one field (title or roadmapId) must be provided',
+  });
+
+export const sendMessageSchema = z.object({
+  content: z
+    .string()
+    .trim()
+    .min(1, 'Message cannot be empty')
+    .max(4000, 'Message is too long (max 4000 characters)'),
+  clientMessageId: z
+    .string()
+    .trim()
+    .min(1, 'clientMessageId cannot be empty')
+    .max(120, 'clientMessageId is too long')
+    .optional(),
+  roadmapId: z.string().uuid('Invalid roadmap ID').optional().nullable(),
+});
