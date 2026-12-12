@@ -1,0 +1,508 @@
+import request from 'supertest';
+import jwt from 'jsonwebtoken';
+import app from '../app';
+import prisma from '../lib/prisma';
+import { aiRateLimiter } from '../modules/ai/ai.routes';
+import { ContextWindowManager } from '../modules/ai/services/context-window';
+
+jest.mock('../lib/prisma', () => ({
+  __esModule: true,
+  default: {
+    $transaction: jest.fn(),
+    roadmap: {
+      findFirst: jest.fn(),
+    },
+    conversation: {
+      create: jest.fn(),
+      findMany: jest.fn(),
+      findFirst: jest.fn(),
+      update: jest.fn(),
+      delete: jest.fn(),
+    },
+    message: {
+      findFirst: jest.fn(),
+      findMany: jest.fn(),
+      count: jest.fn(),
+      create: jest.fn(),
+      update: jest.fn(),
+      updateMany: jest.fn(),
+    },
+  },
+}));
+
+const mockedPrisma = prisma as unknown as {
+  $transaction: jest.Mock;
+  roadmap: { findFirst: jest.Mock };
+  conversation: {
+    create: jest.Mock;
+    findMany: jest.Mock;
+    findFirst: jest.Mock;
+    update: jest.Mock;
+    delete: jest.Mock;
+  };
+  message: {
+    findFirst: jest.Mock;
+    findMany: jest.Mock;
+    count: jest.Mock;
+    create: jest.Mock;
+    update: jest.Mock;
+    updateMany: jest.Mock;
+  };
+};
+
+const TEST_JWT_SECRET = 'test-jwt-secret-for-proodos-ai';
+const USER_A = '11111111-1111-4111-8111-111111111111';
+const CONV_ID = '22222222-2222-4222-8222-222222222222';
+const ROADMAP_ID = '33333333-3333-4333-8333-333333333333';
+const OTHER_ROADMAP_ID = '44444444-4444-4444-8444-444444444444';
+
+function makeAuthToken(userId = USER_A): string {
+  return jwt.sign({ userId }, TEST_JWT_SECRET, { expiresIn: '1h' });
+}
+
+describe('Proodos AI Persistent Conversations API', () => {
+  const originalEnv = process.env;
+  const originalFetch = global.fetch;
+
+  beforeEach(() => {
+    process.env = {
+      ...originalEnv,
+      JWT_SECRET: TEST_JWT_SECRET,
+      AI_PROVIDER: 'openai',
+      AI_API_KEY: 'test-ai-api-key',
+      AI_MODEL: 'gpt-4o-mini',
+    };
+    aiRateLimiter.reset();
+    jest.clearAllMocks();
+
+    mockedPrisma.$transaction.mockImplementation(async (fn: (tx: typeof mockedPrisma) => unknown) =>
+      fn(mockedPrisma)
+    );
+  });
+
+  afterAll(() => {
+    process.env = originalEnv;
+    global.fetch = originalFetch;
+  });
+
+  it('1. rejects unauthenticated requests with 401', async () => {
+    const res = await request(app).get('/api/ai/conversations');
+    expect(res.status).toBe(401);
+  });
+
+  it('2. creates a new conversation and validates optional roadmap ownership', async () => {
+    const created = {
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: ROADMAP_ID,
+      title: 'New Conversation',
+      isTitleCustom: false,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      _count: { messages: 0 },
+    };
+
+    mockedPrisma.roadmap.findFirst.mockResolvedValue({ id: ROADMAP_ID });
+    mockedPrisma.conversation.create.mockResolvedValue(created);
+
+    const res = await request(app)
+      .post('/api/ai/conversations')
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ roadmapId: ROADMAP_ID });
+
+    expect(res.status).toBe(201);
+    expect(res.body.success).toBe(true);
+    expect(res.body.data.id).toBe(CONV_ID);
+    expect(mockedPrisma.roadmap.findFirst).toHaveBeenCalledWith({
+      where: { id: ROADMAP_ID, userId: USER_A },
+      select: { id: true },
+    });
+  });
+
+  it('3. rejects creating a conversation with another user’s roadmapId', async () => {
+    mockedPrisma.roadmap.findFirst.mockResolvedValue(null);
+
+    const res = await request(app)
+      .post('/api/ai/conversations')
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ roadmapId: OTHER_ROADMAP_ID });
+
+    expect(res.status).toBe(404);
+    expect(mockedPrisma.conversation.create).not.toHaveBeenCalled();
+  });
+
+  it('4. lists conversations scoped to the authenticated user', async () => {
+    const conversations = [
+      {
+        id: CONV_ID,
+        userId: USER_A,
+        roadmapId: null,
+        title: 'TypeScript Generics',
+        isTitleCustom: false,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        _count: { messages: 4 },
+      },
+    ];
+    mockedPrisma.conversation.findMany.mockResolvedValue(conversations);
+
+    const res = await request(app)
+      .get('/api/ai/conversations')
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`]);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toHaveLength(1);
+    expect(mockedPrisma.conversation.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { userId: USER_A },
+        orderBy: { updatedAt: 'desc' },
+      })
+    );
+  });
+
+  it('5. retrieves conversation message history and enforces ownership (404 for other user)', async () => {
+    mockedPrisma.conversation.findFirst.mockResolvedValueOnce(null);
+
+    const denied = await request(app)
+      .get(`/api/ai/conversations/${CONV_ID}`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`]);
+    expect(denied.status).toBe(404);
+
+    mockedPrisma.conversation.findFirst.mockResolvedValueOnce({
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: null,
+      title: 'Study Plan',
+      isTitleCustom: false,
+      messages: [
+        { id: 'm1', role: 'USER', status: 'COMPLETED', content: 'Hi', createdAt: new Date().toISOString() },
+        { id: 'm2', role: 'ASSISTANT', status: 'COMPLETED', content: 'Hello!', createdAt: new Date().toISOString() },
+      ],
+    });
+
+    const allowed = await request(app)
+      .get(`/api/ai/conversations/${CONV_ID}`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`]);
+    expect(allowed.status).toBe(200);
+    expect(allowed.body.data.messages).toHaveLength(2);
+  });
+
+  it('6. renames a conversation (marking isTitleCustom: true) and deletes a conversation', async () => {
+    mockedPrisma.conversation.findFirst.mockResolvedValue({ id: CONV_ID });
+    mockedPrisma.conversation.update.mockResolvedValue({
+      id: CONV_ID,
+      title: 'My Custom Title',
+      isTitleCustom: true,
+    });
+
+    const renameRes = await request(app)
+      .patch(`/api/ai/conversations/${CONV_ID}`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ title: 'My Custom Title' });
+
+    expect(renameRes.status).toBe(200);
+    expect(renameRes.body.data.isTitleCustom).toBe(true);
+    expect(mockedPrisma.conversation.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ title: 'My Custom Title', isTitleCustom: true }),
+      })
+    );
+
+    mockedPrisma.conversation.delete.mockResolvedValue({ id: CONV_ID });
+    const deleteRes = await request(app)
+      .delete(`/api/ai/conversations/${CONV_ID}`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`]);
+
+    expect(deleteRes.status).toBe(200);
+    expect(mockedPrisma.conversation.delete).toHaveBeenCalledWith({ where: { id: CONV_ID } });
+  });
+
+  it('7. sends a message, auto-titles conversation <= 60 chars, and persists USER + ASSISTANT messages', async () => {
+    const now = new Date();
+    const conv = {
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: null,
+      title: 'New Conversation',
+      isTitleCustom: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    mockedPrisma.conversation.findFirst.mockResolvedValue(conv);
+    mockedPrisma.message.findFirst.mockResolvedValue(null);
+    mockedPrisma.message.count.mockResolvedValue(0);
+
+    const pendingUserMsg = {
+      id: 'msg-user-1',
+      conversationId: CONV_ID,
+      role: 'USER',
+      status: 'PENDING',
+      content: 'Can you explain how PostgreSQL indexes improve query performance in detail?',
+      clientMessageId: 'client-uuid-1',
+      createdAt: now,
+    };
+    mockedPrisma.message.create
+      .mockResolvedValueOnce(pendingUserMsg)
+      .mockResolvedValueOnce({
+        id: 'msg-assistant-1',
+        conversationId: CONV_ID,
+        role: 'ASSISTANT',
+        status: 'COMPLETED',
+        content: 'Indexes work like a book index using B-trees...',
+        clientMessageId: null,
+        createdAt: new Date(now.getTime() + 100),
+      });
+
+    mockedPrisma.conversation.update.mockResolvedValue({
+      ...conv,
+      title: 'Can you explain how PostgreSQL indexes improve query...',
+    });
+    mockedPrisma.message.findMany.mockResolvedValue([]);
+    mockedPrisma.message.update.mockResolvedValue({
+      ...pendingUserMsg,
+      status: 'COMPLETED',
+    });
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: 'Indexes work like a book index using B-trees...' } }],
+      }),
+    }) as jest.Mock;
+
+    const res = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({
+        content: 'Can you explain how PostgreSQL indexes improve query performance in detail?',
+        clientMessageId: 'client-uuid-1',
+      });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.userMessage.status).toBe('COMPLETED');
+    expect(res.body.data.assistantMessage.role).toBe('ASSISTANT');
+
+    const firstTitleUpdate = mockedPrisma.conversation.update.mock.calls[0][0];
+    expect(firstTitleUpdate.data.title.length).toBeLessThanOrEqual(60);
+  });
+
+  it('8. rejects message-level roadmapId belonging to another user before persisting or calling AI', async () => {
+    mockedPrisma.conversation.findFirst.mockResolvedValue({
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: null,
+      title: 'Test',
+      isTitleCustom: false,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    mockedPrisma.roadmap.findFirst.mockResolvedValue(null);
+    global.fetch = jest.fn();
+
+    const res = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ content: 'Help me with this roadmap', roadmapId: OTHER_ROADMAP_ID });
+
+    expect(res.status).toBe(404);
+    expect(mockedPrisma.message.create).not.toHaveBeenCalled();
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('9. preserves USER message on provider failure and retries safely without duplicating USER message', async () => {
+    const now = new Date();
+    const conv = {
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: null,
+      title: 'Retry Test',
+      isTitleCustom: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const pendingMsg = {
+      id: 'msg-user-retry',
+      conversationId: CONV_ID,
+      role: 'USER',
+      status: 'PENDING',
+      content: 'Explain closures',
+      clientMessageId: 'retry-key-1',
+      createdAt: now,
+    };
+
+    // First attempt: provider fails
+    mockedPrisma.conversation.findFirst.mockResolvedValue(conv);
+    mockedPrisma.message.findFirst.mockResolvedValue(null);
+    mockedPrisma.message.count.mockResolvedValue(0);
+    mockedPrisma.message.create.mockResolvedValueOnce(pendingMsg);
+    mockedPrisma.message.findMany.mockResolvedValue([]);
+    mockedPrisma.message.update.mockResolvedValueOnce({ ...pendingMsg, status: 'FAILED' });
+
+    global.fetch = jest.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      text: async () => 'Service Unavailable',
+    }) as jest.Mock;
+
+    const failRes = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ content: 'Explain closures', clientMessageId: 'retry-key-1' });
+
+    expect(failRes.status).toBe(502);
+    expect(mockedPrisma.message.update).toHaveBeenCalledWith({
+      where: { id: 'msg-user-retry' },
+      data: { status: 'FAILED' },
+    });
+
+    // Second attempt: retry with same clientMessageId
+    jest.clearAllMocks();
+    mockedPrisma.$transaction.mockImplementation(async (fn: (tx: typeof mockedPrisma) => unknown) =>
+      fn(mockedPrisma)
+    );
+    mockedPrisma.conversation.findFirst.mockResolvedValue(conv);
+    mockedPrisma.message.findFirst.mockResolvedValueOnce({ ...pendingMsg, status: 'FAILED' });
+    mockedPrisma.message.updateMany.mockResolvedValueOnce({ count: 1 });
+    mockedPrisma.message.findMany.mockResolvedValue([]);
+    mockedPrisma.message.update.mockResolvedValueOnce({ ...pendingMsg, status: 'COMPLETED' });
+    mockedPrisma.message.create.mockResolvedValueOnce({
+      id: 'msg-assistant-retry',
+      conversationId: CONV_ID,
+      role: 'ASSISTANT',
+      status: 'COMPLETED',
+      content: 'A closure captures its lexical scope.',
+      clientMessageId: null,
+      createdAt: new Date(now.getTime() + 100),
+    });
+    mockedPrisma.conversation.update.mockResolvedValue(conv);
+
+    global.fetch = jest.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: 'A closure captures its lexical scope.' } }],
+      }),
+    }) as jest.Mock;
+
+    const retryRes = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ content: 'Explain closures', clientMessageId: 'retry-key-1' });
+
+    expect(retryRes.status).toBe(201);
+    expect(retryRes.body.data.userMessage.id).toBe('msg-user-retry');
+    expect(retryRes.body.data.assistantMessage.content).toBe('A closure captures its lexical scope.');
+    // Only assistant message was created on retry; no duplicate USER message
+    expect(mockedPrisma.message.create).toHaveBeenCalledTimes(1);
+    expect(mockedPrisma.message.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ role: 'ASSISTANT' }),
+      })
+    );
+  });
+
+  it('10. blocks simultaneous duplicate request (PENDING -> 409) and replays COMPLETED request (200)', async () => {
+    const now = new Date();
+    const conv = {
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: null,
+      title: 'Concurrency Test',
+      isTitleCustom: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    mockedPrisma.conversation.findFirst.mockResolvedValue(conv);
+    mockedPrisma.message.findFirst.mockResolvedValueOnce({
+      id: 'msg-pending',
+      conversationId: CONV_ID,
+      role: 'USER',
+      status: 'PENDING',
+      content: 'Hello',
+      clientMessageId: 'concurrent-key',
+      createdAt: now,
+    });
+    global.fetch = jest.fn();
+
+    const conflictRes = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ content: 'Hello', clientMessageId: 'concurrent-key' });
+
+    expect(conflictRes.status).toBe(409);
+    expect(global.fetch).not.toHaveBeenCalled();
+
+    // Replay when COMPLETED
+    mockedPrisma.message.findFirst
+      .mockResolvedValueOnce({
+        id: 'msg-done',
+        conversationId: CONV_ID,
+        role: 'USER',
+        status: 'COMPLETED',
+        content: 'Hello',
+        clientMessageId: 'done-key',
+        createdAt: now,
+      })
+      .mockResolvedValueOnce({
+        id: 'msg-reply',
+        conversationId: CONV_ID,
+        role: 'ASSISTANT',
+        status: 'COMPLETED',
+        content: 'Cached reply',
+        clientMessageId: null,
+        createdAt: now,
+      });
+
+    const replayRes = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ content: 'Hello', clientMessageId: 'done-key' });
+
+    expect(replayRes.status).toBe(200);
+    expect(replayRes.body.data.assistantMessage.content).toBe('Cached reply');
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('11. rejects empty and oversized message inputs with 400', async () => {
+    const emptyRes = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ content: '   ' });
+    expect(emptyRes.status).toBe(400);
+
+    const oversizedRes = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ content: 'a'.repeat(4001) });
+    expect(oversizedRes.status).toBe(400);
+  });
+
+  it('12. ContextWindowManager enforces message and character budgets while preserving system prompt & latest message', () => {
+    const manager = new ContextWindowManager({
+      maxHistoryMessages: 3,
+      maxHistoryChars: 50,
+      maxSystemChars: 100,
+      maxTotalChars: 200,
+    });
+
+    const output = manager.buildWindow({
+      systemPrompt: 'System instructions',
+      history: [
+        { role: 'user', content: 'Oldest message 12345' },
+        { role: 'assistant', content: 'Reply 12345' },
+        { role: 'user', content: 'Recent Q' },
+        { role: 'assistant', content: 'Recent A' },
+      ],
+      latestUserMessage: { role: 'user', content: 'Current question' },
+    });
+
+    expect(output.systemPrompt).toBe('System instructions');
+    expect(output.messages[output.messages.length - 1]).toEqual({
+      role: 'user',
+      content: 'Current question',
+    });
+    expect(output.droppedMessageCount).toBeGreaterThan(0);
+    expect(output.messages.length).toBeLessThanOrEqual(4);
+  });
+});
