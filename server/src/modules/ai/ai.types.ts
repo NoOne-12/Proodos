@@ -45,8 +45,19 @@ export interface AIProviderConfig {
   timeoutMs?: number;
 }
 
+export interface ChatMessageInput {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AIChatCompletionInput {
+  systemPrompt: string;
+  messages: ChatMessageInput[];
+}
+
 export interface AIProvider {
   readonly name: SupportedAIProvider;
   generateRoadmap(input: AIRoadmapGenerationInput): Promise<unknown>;
   improveRoadmap(input: AIRoadmapImproveInput): Promise<unknown>;
+  generateChatResponse(input: AIChatCompletionInput): Promise<string>;
 }
