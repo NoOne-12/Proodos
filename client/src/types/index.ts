@@ -221,3 +221,39 @@ export interface AIRoadmapImproveInput {
   draft: AIRoadmapDraft;
   instructions: string;
 }
+
+export type MessageRole = 'USER' | 'ASSISTANT';
+export type MessageStatus = 'PENDING' | 'COMPLETED' | 'FAILED';
+
+export interface AssistantMessage {
+  id: string;
+  conversationId: string;
+  role: MessageRole;
+  status: MessageStatus;
+  content: string;
+  clientMessageId?: string | null;
+  createdAt: string;
+}
+
+export interface ConversationSummary {
+  id: string;
+  userId: string;
+  roadmapId?: string | null;
+  title: string;
+  isTitleCustom: boolean;
+  createdAt: string;
+  updatedAt: string;
+  _count?: {
+    messages: number;
+  };
+}
+
+export interface ConversationDetail extends ConversationSummary {
+  messages: AssistantMessage[];
+}
+
+export interface SendMessageResponse {
+  userMessage: AssistantMessage;
+  assistantMessage: AssistantMessage;
+  conversation: ConversationSummary;
+}
