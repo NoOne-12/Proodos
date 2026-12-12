@@ -24,6 +24,7 @@ model User {
   notifications       Notification[]
   oauthAccounts       OAuthAccount[]
   passwordResetTokens PasswordResetToken[]
+  conversations       Conversation[]
 }
 
 model Notification {
@@ -78,6 +79,7 @@ model Roadmap {
   updatedAt          DateTime      @updatedAt
   categories         Category[]
   goals              Goal[]
+  conversations      Conversation[]
 }
 
 model Category {
@@ -159,4 +161,45 @@ enum GoalStatus {
   ACTIVE
   COMPLETED
   FAILED
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+}
+
+enum MessageStatus {
+  PENDING
+  COMPLETED
+  FAILED
+}
+
+model Conversation {
+  id            String    @id @default(uuid())
+  userId        String
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  roadmapId     String?
+  roadmap       Roadmap?  @relation(fields: [roadmapId], references: [id], onDelete: SetNull)
+  title         String    @default("New Conversation")
+  isTitleCustom Boolean   @default(false)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  messages      Message[]
+
+  @@index([userId, updatedAt(sort: Desc)])
+  @@index([roadmapId])
+}
+
+model Message {
+  id              String        @id @default(uuid())
+  conversationId  String
+  conversation    Conversation  @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  role            MessageRole
+  status          MessageStatus @default(COMPLETED)
+  content         String
+  clientMessageId String?
+  createdAt       DateTime      @default(now())
+
+  @@unique([conversationId, clientMessageId])
+  @@index([conversationId, createdAt])
 }
