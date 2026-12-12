@@ -18,7 +18,8 @@ import {
   Play,
   Search as SearchIcon,
   PanelLeftClose,
-  PanelLeft
+  PanelLeft,
+  Bot
 } from 'lucide-react';
 import { RootState } from '../store';
 import { logout } from '../store/authSlice';
@@ -102,6 +103,7 @@ export const MainLayout: React.FC = () => {
     { name: 'Goals', path: '/goals', icon: Target },
     { name: 'Analytics', path: '/statistics', icon: BarChart2 },
     { name: 'History', path: '/history', icon: Clock },
+    { name: 'AI Assistant', path: '/assistant', icon: Bot },
     { name: 'Settings', path: '/settings', icon: Settings },
   ];
 

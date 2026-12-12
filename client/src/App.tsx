@@ -13,6 +13,7 @@ import GoalsPage from './pages/GoalsPage';
 import StatisticsPage from './pages/StatisticsPage';
 import HistoryPage from './pages/HistoryPage';
 import SettingsPage from './pages/SettingsPage';
+import AIAssistantPage from './pages/AIAssistantPage';
 import Login from './pages/Login';
 import Register from './pages/Register';
 import ForgotPasswordPage from './pages/ForgotPasswordPage';
@@ -129,6 +130,7 @@ function App() {
               <Route path="/goals" element={<GoalsPage />} />
               <Route path="/statistics" element={<StatisticsPage />} />
               <Route path="/history" element={<HistoryPage />} />
+              <Route path="/assistant" element={<AIAssistantPage />} />
               <Route path="/settings" element={<SettingsPage />} />
             </Route>
 
