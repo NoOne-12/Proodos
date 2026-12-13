@@ -503,5 +503,228 @@ describe('Proodos AI Context Retrieval Foundation (Milestone 2.2.1)', () => {
 
       expect(res.text).toContain('Recorded study pace: 30 min/day (7d avg) | 20 min/day (30d avg, 600 min/active study day)');
     });
+
+    it('handles UTC-midnight targetDate consistently as due today (daysRemaining = 0)', async () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-12-13T12:00:00.000Z'));
+      try {
+        mockedPrisma.roadmap.findFirst.mockResolvedValueOnce({
+          id: ROADMAP_ID,
+          title: 'Timezone Check',
+          description: null,
+          status: 'ACTIVE',
+          dailyTargetMinutes: 30,
+          targetDate: new Date('2026-12-13T00:00:00.000Z'),
+          categories: [
+            {
+              name: 'Core',
+              skills: [
+                { title: 'Skill A', status: 'NOT_STARTED', estimatedMinutes: 60, description: null, resourceUrl: null },
+              ],
+            },
+          ],
+        });
+
+        const res = await new RoadmapStructureContextSource().fetchContext({
+          userId: USER_ID,
+          roadmapId: ROADMAP_ID,
+          query: 'Am I on track?',
+          intent: analyzeQueryIntent('Am I on track?'),
+        });
+
+        expect(res.text).toContain('Target date: 2026-12-13 (due today)');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('handles planning edge cases: all estimated, zero remaining, all unestimated, and missing targetDate', async () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-12-13T12:00:00.000Z'));
+      try {
+        // 1. All remaining skills estimated + future targetDate
+        mockedPrisma.roadmap.findFirst.mockResolvedValueOnce({
+          id: ROADMAP_ID,
+          title: 'All Estimated',
+          description: null,
+          status: 'ACTIVE',
+          dailyTargetMinutes: 30,
+          targetDate: new Date('2026-12-23T00:00:00.000Z'),
+          categories: [
+            {
+              name: 'Core',
+              skills: [
+                { title: 'S1', status: 'NOT_STARTED', estimatedMinutes: 100, description: null, resourceUrl: null },
+                { title: 'S2', status: 'IN_PROGRESS', estimatedMinutes: 200, description: null, resourceUrl: null },
+              ],
+            },
+          ],
+        });
+        const allEst = await new RoadmapStructureContextSource().fetchContext({
+          userId: USER_ID,
+          roadmapId: ROADMAP_ID,
+          intent: analyzeQueryIntent('Is my schedule realistic?'),
+        });
+        expect(allEst.text).toContain('Remaining workload (estimated): 300 min across 2/2 remaining skills (0 without estimates)');
+        expect(allEst.text).toContain('Target date: 2026-12-23 (10 day(s) remaining) | Required pace (estimated skills): ~30 min/day');
+        expect(allEst.text).not.toContain('partial estimate');
+
+        // 2. Zero remaining workload (all COMPLETED) + future targetDate
+        mockedPrisma.roadmap.findFirst.mockResolvedValueOnce({
+          id: ROADMAP_ID,
+          title: 'Completed Roadmap',
+          description: null,
+          status: 'ACTIVE',
+          dailyTargetMinutes: 30,
+          targetDate: new Date('2026-12-23T00:00:00.000Z'),
+          categories: [
+            {
+              name: 'Core',
+              skills: [
+                { title: 'S1', status: 'COMPLETED', estimatedMinutes: 60, description: null, resourceUrl: null },
+              ],
+            },
+          ],
+        });
+        const zeroRem = await new RoadmapStructureContextSource().fetchContext({
+          userId: USER_ID,
+          roadmapId: ROADMAP_ID,
+          intent: analyzeQueryIntent('How much is left?'),
+        });
+        expect(zeroRem.text).toContain('0 remaining skills');
+        expect(zeroRem.text).toContain('All skills in this roadmap are completed.');
+
+        // 3. All remaining skills unestimated + future targetDate
+        mockedPrisma.roadmap.findFirst.mockResolvedValueOnce({
+          id: ROADMAP_ID,
+          title: 'Unestimated',
+          description: null,
+          status: 'ACTIVE',
+          dailyTargetMinutes: 30,
+          targetDate: new Date('2026-12-23T00:00:00.000Z'),
+          categories: [
+            {
+              name: 'Core',
+              skills: [
+                { title: 'S1', status: 'NOT_STARTED', estimatedMinutes: null, description: null, resourceUrl: null },
+              ],
+            },
+          ],
+        });
+        const allUnest = await new RoadmapStructureContextSource().fetchContext({
+          userId: USER_ID,
+          roadmapId: ROADMAP_ID,
+          intent: analyzeQueryIntent('Can I finish on time?'),
+        });
+        expect(allUnest.text).toContain('Remaining effort cannot be estimated (no skill time estimates)');
+
+        // 4. Missing targetDate
+        mockedPrisma.roadmap.findFirst.mockResolvedValueOnce({
+          id: ROADMAP_ID,
+          title: 'No Deadline',
+          description: null,
+          status: 'ACTIVE',
+          dailyTargetMinutes: 30,
+          targetDate: null,
+          categories: [
+            {
+              name: 'Core',
+              skills: [
+                { title: 'S1', status: 'NOT_STARTED', estimatedMinutes: 60, description: null, resourceUrl: null },
+              ],
+            },
+          ],
+        });
+        const noDate = await new RoadmapStructureContextSource().fetchContext({
+          userId: USER_ID,
+          roadmapId: ROADMAP_ID,
+          intent: analyzeQueryIntent('What is my target date?'),
+        });
+        expect(noDate.text).toContain('Target date: Not set');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('falls back to ordered NOT_STARTED skills when none are IN_PROGRESS, and retrieves COMPLETED only when matched', async () => {
+      mockedPrisma.roadmap.findFirst.mockResolvedValue({
+        id: ROADMAP_ID,
+        title: 'Ordered Path',
+        description: null,
+        status: 'ACTIVE',
+        dailyTargetMinutes: 30,
+        targetDate: null,
+        categories: [
+          {
+            name: 'Foundations',
+            skills: [
+              { title: 'HTTP Basics', status: 'COMPLETED', estimatedMinutes: 30, description: 'Requests & responses', resourceUrl: null },
+              { title: 'REST Principles', status: 'NOT_STARTED', estimatedMinutes: 45, description: 'Resources & verbs', resourceUrl: null },
+            ],
+          },
+          {
+            name: 'Persistence',
+            skills: [
+              { title: 'SQL Queries', status: 'NOT_STARTED', estimatedMinutes: 60, description: 'SELECT & JOIN', resourceUrl: null },
+            ],
+          },
+        ],
+      });
+
+      const source = new RoadmapStructureContextSource();
+
+      // Next step query -> falls back to NOT_STARTED in order; excludes COMPLETED from Focus Skill Details
+      const nextRes = await source.fetchContext({
+        userId: USER_ID,
+        roadmapId: ROADMAP_ID,
+        query: 'What should I study next?',
+        intent: analyzeQueryIntent('What should I study next?'),
+      });
+      expect(nextRes.text).toContain('- REST Principles (Foundations, #2/2) | Status: NOT_STARTED');
+      expect(nextRes.text).toContain('- SQL Queries (Persistence, #1/1) | Status: NOT_STARTED');
+      expect(nextRes.text).not.toContain('- HTTP Basics (Foundations, #1/2)');
+
+      // Explicit review query -> matches COMPLETED skill
+      const reviewRes = await source.fetchContext({
+        userId: USER_ID,
+        roadmapId: ROADMAP_ID,
+        query: 'Can we review HTTP Basics?',
+        intent: analyzeQueryIntent('Can we review HTTP Basics?'),
+      });
+      expect(reviewRes.text).toContain('- HTTP Basics (Foundations, #1/2) | Status: COMPLETED');
+    });
+
+    it('preserves Context Availability Note and base instructions when all 4 sources fail or truncate', async () => {
+      const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+      const failingBuilder = new LearningContextBuilder([
+        { name: 'roadmaps', fetchContext: async () => ({ sourceName: 'roadmaps', status: 'ERROR', priority: 100, text: null }) },
+        { name: 'progress', fetchContext: async () => ({ sourceName: 'progress', status: 'ERROR', priority: 95, text: null }) },
+        { name: 'goals', fetchContext: async () => ({ sourceName: 'goals', status: 'ERROR', priority: 90, text: null }) },
+        { name: 'sessions', fetchContext: async () => ({ sourceName: 'sessions', status: 'ERROR', priority: 85, text: null }) },
+      ]);
+
+      const allFail = await failingBuilder.buildContext({
+        userId: USER_ID,
+        query: 'How am I doing?',
+      });
+      expect(allFail.unavailableSources).toEqual(['roadmaps', 'progress', 'goals', 'sessions']);
+      expect(allFail.contextText).toContain('temporarily unavailable (roadmaps, progress, goals, sessions)');
+
+      // Truncated section + availability note together under tight budget
+      const mixedBuilder = new LearningContextBuilder([
+        { name: 'roadmaps', fetchContext: async () => ({ sourceName: 'roadmaps', status: 'OK', priority: 100, text: 'X'.repeat(900) }) },
+        { name: 'goals', fetchContext: async () => ({ sourceName: 'goals', status: 'ERROR', priority: 90, text: null }) },
+      ]);
+      const budget = calculateAvailableContextBudget(2100);
+      const mixed = await mixedBuilder.buildContext({
+        userId: USER_ID,
+        query: 'Roadmap and goals',
+        maxContextChars: budget,
+      });
+      const fullPrompt = buildAssistantSystemPrompt({ learningContextText: mixed.contextText });
+      expect(fullPrompt).toContain(buildBaseAssistantInstructions());
+      expect(mixed.contextText).toContain('... [truncated]');
+      expect(mixed.contextText).toContain('temporarily unavailable (goals)');
+      expect(fullPrompt.length).toBeLessThanOrEqual(2100);
+      consoleSpy.mockRestore();
+    });
   });
 });
