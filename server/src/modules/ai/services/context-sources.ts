@@ -11,6 +11,62 @@ import {
 
 const MAX_SKILLS_PER_ROADMAP_SUMMARY = 25;
 const MAX_SESSION_NOTE_CHARS = 120;
+const MAX_SKILL_DESCRIPTION_CHARS = 160;
+const MAX_SKILL_NOTE_CHARS = 120;
+const MAX_FOCUS_SKILLS = 3;
+
+const QUERY_STOPWORDS = new Set([
+  'a', 'an', 'and', 'are', 'can', 'do', 'for', 'how', 'i', 'in', 'is', 'it',
+  'me', 'my', 'next', 'of', 'on', 'or', 'should', 'skill', 'skills', 'study',
+  'the', 'this', 'to', 'what', 'with',
+]);
+
+interface DetailedSkillItem {
+  title: string;
+  categoryName: string;
+  positionInCategory: number;
+  categoryTotal: number;
+  status: string;
+  estimatedMinutes: number | null;
+  description?: string | null;
+  resourceUrl?: string | null;
+  notes?: string | null;
+}
+
+function selectFocusSkills(
+  allSkills: DetailedSkillItem[],
+  queryTokens: string[]
+): DetailedSkillItem[] {
+  const meaningfulTokens = queryTokens.filter((t) => t.length >= 2 && !QUERY_STOPWORDS.has(t));
+
+  if (meaningfulTokens.length > 0) {
+    const scored = allSkills
+      .map((skill) => {
+        const haystack = `${skill.title} ${skill.categoryName}`.toLowerCase();
+        let score = 0;
+        for (const token of meaningfulTokens) {
+          if (new RegExp(`\\b${token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(haystack)) {
+            score += 1;
+          }
+        }
+        return { skill, score };
+      })
+      .filter((item) => item.score > 0)
+      .sort((a, b) => b.score - a.score);
+
+    if (scored.length > 0) {
+      return scored.slice(0, MAX_FOCUS_SKILLS).map((item) => item.skill);
+    }
+  }
+
+  const inProgress = allSkills.filter((s) => s.status === 'IN_PROGRESS');
+  if (inProgress.length > 0) {
+    return inProgress.slice(0, MAX_FOCUS_SKILLS);
+  }
+
+  const notStarted = allSkills.filter((s) => s.status === 'NOT_STARTED');
+  return notStarted.slice(0, 2);
+}
 
 function computeCalendarStreak(startedAtDates: Date[], today: Date): {
   distinctDaysLast30: number;
@@ -54,10 +110,12 @@ export class RoadmapStructureContextSource implements ContextSourceProvider {
   public readonly name = 'roadmaps';
 
   async fetchContext(req: ContextSourceRequest): Promise<ContextSourceResult> {
-    const priority = req.roadmapId || req.intent.roadmap ? 100 : 75;
+    const priority =
+      req.roadmapId || req.intent.roadmap || req.intent.skillHelp || req.intent.planning ? 100 : 75;
 
     try {
       if (req.roadmapId) {
+        const includeSkillNotes = req.intent.includeSessionNotes;
         const roadmap = await prisma.roadmap.findFirst({
           where: {
             id: req.roadmapId,
@@ -80,6 +138,9 @@ export class RoadmapStructureContextSource implements ContextSourceProvider {
                     title: true,
                     status: true,
                     estimatedMinutes: true,
+                    description: true,
+                    resourceUrl: true,
+                    ...(includeSkillNotes ? { notes: true } : {}),
                   },
                 },
               },
@@ -91,25 +152,38 @@ export class RoadmapStructureContextSource implements ContextSourceProvider {
           return { sourceName: this.name, status: 'EMPTY', priority, text: null };
         }
 
-        const allSkills: Array<{
-          title: string;
-          categoryName: string;
-          status: string;
-          estimatedMinutes: number | null;
-        }> = [];
-        for (const cat of roadmap.categories) {
-          for (const skill of cat.skills) {
+        const allSkills: DetailedSkillItem[] = [];
+        const categorySummaries: string[] = [];
+
+        roadmap.categories.forEach((cat, catIdx) => {
+          const catTotal = cat.skills.length;
+          let catCompleted = 0;
+          let catInProgress = 0;
+
+          cat.skills.forEach((skill, skillIdx) => {
+            if (skill.status === 'COMPLETED') catCompleted += 1;
+            else if (skill.status === 'IN_PROGRESS') catInProgress += 1;
+
             allSkills.push({
               title: skill.title,
               categoryName: cat.name,
+              positionInCategory: skillIdx + 1,
+              categoryTotal: catTotal,
               status: skill.status,
               estimatedMinutes: skill.estimatedMinutes,
+              description: skill.description,
+              resourceUrl: skill.resourceUrl,
+              notes: includeSkillNotes && 'notes' in skill ? (skill.notes as string | null) : null,
             });
-          }
-        }
+          });
+
+          const inProgSuffix = catInProgress > 0 ? `, ${catInProgress} in progress` : '';
+          categorySummaries.push(`${catIdx + 1}. ${cat.name} (${catCompleted}/${catTotal}${inProgSuffix})`);
+        });
 
         const total = allSkills.length;
-        const completed = allSkills.filter((s) => s.status === 'COMPLETED').length;
+        const completedSkills = allSkills.filter((s) => s.status === 'COMPLETED');
+        const completed = completedSkills.length;
         const inProgress = allSkills.filter((s) => s.status === 'IN_PROGRESS');
         const notStarted = allSkills.filter((s) => s.status === 'NOT_STARTED');
         const progressPct = total > 0 ? Math.round((completed / total) * 100) : 0;
@@ -119,25 +193,90 @@ export class RoadmapStructureContextSource implements ContextSourceProvider {
           `Status: ${roadmap.status} | Daily target: ${roadmap.dailyTargetMinutes} min/day | Progress: ${progressPct}% (${completed}/${total} skills completed)`,
         ];
 
-        if (roadmap.targetDate) {
-          lines.push(`Target date: ${format(new Date(roadmap.targetDate), 'yyyy-MM-dd')}`);
+        const remainingSkills = [...inProgress, ...notStarted];
+        const estimatedRemaining = remainingSkills.filter(
+          (s) => typeof s.estimatedMinutes === 'number' && s.estimatedMinutes > 0
+        );
+        const remainingEstimatedMinutes = estimatedRemaining.reduce(
+          (sum, s) => sum + (s.estimatedMinutes ?? 0),
+          0
+        );
+        const unestimatedCount = remainingSkills.length - estimatedRemaining.length;
+
+        if (remainingSkills.length > 0) {
+          lines.push(
+            `Remaining workload (estimated): ${remainingEstimatedMinutes} min across ${estimatedRemaining.length}/${remainingSkills.length} remaining skills (${unestimatedCount} without estimates)`
+          );
         }
+
+        if (roadmap.targetDate) {
+          const targetDateObj = new Date(roadmap.targetDate);
+          const targetDateStr = format(targetDateObj, 'yyyy-MM-dd');
+          const todayStart = startOfDay(new Date());
+          const targetStart = startOfDay(targetDateObj);
+          const daysRemaining = Math.round(
+            (targetStart.getTime() - todayStart.getTime()) / (1000 * 60 * 60 * 24)
+          );
+
+          if (daysRemaining < 0) {
+            lines.push(`Target date: ${targetDateStr} (overdue by ${Math.abs(daysRemaining)} day(s))`);
+          } else if (daysRemaining === 0) {
+            lines.push(`Target date: ${targetDateStr} (due today)`);
+          } else if (remainingEstimatedMinutes > 0) {
+            const requiredMinPerDay = Math.ceil(remainingEstimatedMinutes / daysRemaining);
+            lines.push(
+              `Target date: ${targetDateStr} (${daysRemaining} day(s) remaining) | Required pace (estimated skills): ~${requiredMinPerDay} min/day${unestimatedCount > 0 ? ' (partial estimate; excludes unestimated skills)' : ''}`
+            );
+          } else if (remainingSkills.length > 0) {
+            lines.push(
+              `Target date: ${targetDateStr} (${daysRemaining} day(s) remaining) | Remaining effort cannot be estimated (no skill time estimates)`
+            );
+          } else {
+            lines.push(`Target date: ${targetDateStr} (${daysRemaining} day(s) remaining) | 0 remaining skills`);
+          }
+        } else {
+          lines.push('Target date: Not set');
+        }
+
         if (roadmap.description) {
           lines.push(`Description: ${roadmap.description.slice(0, 240)}`);
         }
 
+        if (total === 0) {
+          lines.push('No skills found in the selected roadmap.');
+        }
+
+        if (categorySummaries.length > 0) {
+          lines.push(`Categories (in order): ${categorySummaries.join(' | ')}`);
+        }
+
+        if (completedSkills.length > 0) {
+          const shown = Math.min(5, completedSkills.length);
+          const label = completedSkills.length > 5 ? `showing ${shown} of ${completedSkills.length}` : `${shown}`;
+          lines.push(
+            `Completed (${label}): ${completedSkills
+              .slice(0, 5)
+              .map((s) => `${s.title} (${s.categoryName})`)
+              .join(', ')}`
+          );
+        }
+
         const prioritizedSkills = [...inProgress, ...notStarted].slice(0, MAX_SKILLS_PER_ROADMAP_SUMMARY);
         if (inProgress.length > 0) {
+          const shown = Math.min(5, inProgress.length);
+          const label = inProgress.length > 5 ? `showing ${shown} of ${inProgress.length}` : `${shown}`;
           lines.push(
-            `In Progress: ${inProgress
+            `In Progress (${label}): ${inProgress
               .slice(0, 5)
               .map((s) => `${s.title} (${s.categoryName})`)
               .join(', ')}`
           );
         }
         if (notStarted.length > 0) {
+          const shown = Math.min(5, notStarted.length);
+          const label = notStarted.length > 5 ? `showing ${shown} of ${notStarted.length}` : `${shown}`;
           lines.push(
-            `Next Up: ${notStarted
+            `Next Up (${label}): ${notStarted
               .slice(0, 5)
               .map((s) => `${s.title} (${s.categoryName})`)
               .join(', ')}`
@@ -145,6 +284,26 @@ export class RoadmapStructureContextSource implements ContextSourceProvider {
         }
         if (prioritizedSkills.length === 0 && total > 0) {
           lines.push('All skills in this roadmap are completed.');
+        }
+
+        const focusSkills = selectFocusSkills(allSkills, req.intent.tokens);
+        if (focusSkills.length > 0) {
+          lines.push('[Focus Skill Details]');
+          for (const s of focusSkills) {
+            const estLabel = s.estimatedMinutes ? `Est: ${s.estimatedMinutes} min` : 'Est: unestimated';
+            lines.push(
+              `- ${s.title} (${s.categoryName}, #${s.positionInCategory}/${s.categoryTotal}) | Status: ${s.status} | ${estLabel}`
+            );
+            if (s.resourceUrl) {
+              lines.push(`  User-recorded resource URL (unverified): ${s.resourceUrl}`);
+            }
+            if (s.description?.trim()) {
+              lines.push(`  Description: ${s.description.trim().slice(0, MAX_SKILL_DESCRIPTION_CHARS)}`);
+            }
+            if (includeSkillNotes && s.notes?.trim()) {
+              lines.push(`  User Notes: ${s.notes.trim().slice(0, MAX_SKILL_NOTE_CHARS)}`);
+            }
+          }
         }
 
         return {
@@ -155,14 +314,14 @@ export class RoadmapStructureContextSource implements ContextSourceProvider {
         };
       }
 
-      // General Study mode: up to 3 active roadmaps
-      const roadmaps = await prisma.roadmap.findMany({
+      // General Study mode: up to 3 active roadmaps (fetch 4 for reliable hasMore detection)
+      const roadmapsRaw = await prisma.roadmap.findMany({
         where: {
           userId: req.userId,
           status: 'ACTIVE',
         },
         orderBy: { updatedAt: 'desc' },
-        take: 3,
+        take: 4,
         select: {
           title: true,
           dailyTargetMinutes: true,
@@ -182,12 +341,18 @@ export class RoadmapStructureContextSource implements ContextSourceProvider {
         },
       });
 
+      const hasMoreRoadmaps = roadmapsRaw.length > 3;
+      const roadmaps = hasMoreRoadmaps ? roadmapsRaw.slice(0, 3) : roadmapsRaw;
+
       if (roadmaps.length === 0) {
         return {
           sourceName: this.name,
           status: 'EMPTY',
           priority,
-          text: req.intent.roadmap ? '[Active Roadmaps]\nNo active roadmaps found.' : null,
+          text:
+            req.intent.roadmap || req.intent.isAmbiguous
+              ? '[Active Roadmaps]\nNo active roadmaps found.'
+              : null,
         };
       }
 
@@ -217,6 +382,9 @@ export class RoadmapStructureContextSource implements ContextSourceProvider {
           `- ${rm.title}: ${pct}% (${completed}/${total} skills), ${rm.dailyTargetMinutes} min/day${focus ? ` | Focus: ${focus}` : ''}`
         );
       }
+      if (hasMoreRoadmaps) {
+        lines.push('- ...additional active roadmaps exist (showing 3 most recently updated).');
+      }
 
       return {
         sourceName: this.name,
@@ -244,7 +412,8 @@ export class ProgressSummaryContextSource implements ContextSourceProvider {
   public readonly name = 'progress';
 
   async fetchContext(req: ContextSourceRequest): Promise<ContextSourceResult> {
-    const priority = req.intent.progress ? 95 : req.intent.isAmbiguous ? 80 : 60;
+    const priority =
+      req.intent.progress || req.intent.planning ? 95 : req.intent.isAmbiguous ? 80 : 60;
 
     try {
       const today = new Date();
@@ -317,15 +486,21 @@ export class ProgressSummaryContextSource implements ContextSourceProvider {
           sourceName: this.name,
           status: 'EMPTY',
           priority,
-          text: req.intent.progress
-            ? '[Progress Summary]\nNo learning sessions or skills recorded yet.'
-            : null,
+          text:
+            req.intent.progress || req.intent.isAmbiguous || req.roadmapId
+              ? `[Progress Summary${req.roadmapId ? ' (Selected Roadmap)' : ''}]\nNo learning sessions or skills recorded yet.`
+              : null,
         };
       }
+
+      const avg7d = Math.round(weekMinutes / 7);
+      const avg30d = Math.round(monthMinutes / 30);
+      const activeDayAvg = distinctDaysLast30 > 0 ? Math.round(monthMinutes / distinctDaysLast30) : 0;
 
       const lines = [
         `[Progress Summary${req.roadmapId ? ' (Selected Roadmap)' : ''}]`,
         `Today: ${todayMinutes} min | Last 7 days: ${weekMinutes} min (${weekSessions} sessions) | Last 30 days: ${monthMinutes} min (${monthSessions} sessions across ${distinctDaysLast30} study days)`,
+        `Recorded study pace: ${avg7d} min/day (7d avg) | ${avg30d} min/day (30d avg${distinctDaysLast30 > 0 ? `, ${activeDayAvg} min/active study day` : ''})`,
         `Current streak: ${currentStreak} day(s) | Skills: ${completed} completed, ${inProgress} in progress, ${notStarted} not started`,
       ];
 
@@ -358,7 +533,7 @@ export class GoalsContextSource implements ContextSourceProvider {
     const priority = req.intent.goals ? 90 : req.intent.isAmbiguous ? 65 : 50;
 
     try {
-      const goals = await prisma.goal.findMany({
+      const goalsRaw = await prisma.goal.findMany({
         where: {
           userId: req.userId,
           status: 'ACTIVE',
@@ -367,7 +542,7 @@ export class GoalsContextSource implements ContextSourceProvider {
             : {}),
         },
         orderBy: [{ deadline: 'asc' }, { createdAt: 'desc' }],
-        take: 8,
+        take: 9,
         select: {
           title: true,
           type: true,
@@ -380,12 +555,18 @@ export class GoalsContextSource implements ContextSourceProvider {
         },
       });
 
+      const hasMoreGoals = goalsRaw.length > 8;
+      const goals = hasMoreGoals ? goalsRaw.slice(0, 8) : goalsRaw;
+
       if (goals.length === 0) {
         return {
           sourceName: this.name,
           status: 'EMPTY',
           priority,
-          text: req.intent.goals ? '[Active Goals]\nNo active goals set.' : null,
+          text:
+            req.intent.goals || req.intent.isAmbiguous
+              ? '[Active Goals]\nNo active goals recorded.'
+              : null,
         };
       }
 
@@ -394,10 +575,13 @@ export class GoalsContextSource implements ContextSourceProvider {
         const deadlineStr = goal.deadline
           ? `, due ${format(new Date(goal.deadline), 'yyyy-MM-dd')}`
           : '';
-        const roadmapStr = goal.roadmap?.title ? ` [${goal.roadmap.title}]` : '';
+        const scopeTag = goal.roadmap?.title ? `[${goal.roadmap.title}]` : '[Global]';
         lines.push(
-          `- ${goal.title}${roadmapStr}: ${goal.currentValue}/${goal.targetValue} (${goal.type}${deadlineStr})`
+          `- ${goal.title} ${scopeTag}: ${goal.currentValue}/${goal.targetValue} (${goal.type}${deadlineStr})`
         );
+      }
+      if (hasMoreGoals) {
+        lines.push('- ...additional active goals exist (showing 8).');
       }
 
       return {
@@ -436,8 +620,9 @@ export class LearningSessionsContextSource implements ContextSourceProvider {
     try {
       const thirtyDaysAgo = subDays(startOfDay(new Date()), 29);
       const includeNotes = req.intent.includeSessionNotes;
+      const limit = includeNotes ? 5 : 6;
 
-      const sessions = await prisma.learningSession.findMany({
+      const sessionsRaw = await prisma.learningSession.findMany({
         where: {
           userId: req.userId,
           startedAt: { gte: thirtyDaysAgo },
@@ -446,7 +631,7 @@ export class LearningSessionsContextSource implements ContextSourceProvider {
             : {}),
         },
         orderBy: { startedAt: 'desc' },
-        take: includeNotes ? 5 : 6,
+        take: limit + 1,
         select: {
           startedAt: true,
           durationMinutes: true,
@@ -457,6 +642,13 @@ export class LearningSessionsContextSource implements ContextSourceProvider {
               category: {
                 select: {
                   name: true,
+                  ...(!req.roadmapId
+                    ? {
+                        roadmap: {
+                          select: { title: true },
+                        },
+                      }
+                    : {}),
                 },
               },
             },
@@ -464,28 +656,39 @@ export class LearningSessionsContextSource implements ContextSourceProvider {
         },
       });
 
+      const hasMoreSessions = sessionsRaw.length > limit;
+      const sessions = hasMoreSessions ? sessionsRaw.slice(0, limit) : sessionsRaw;
+
       if (sessions.length === 0) {
         return {
           sourceName: this.name,
           status: 'EMPTY',
           priority,
-          text: req.intent.sessions
-            ? '[Recent Learning Sessions]\nNo learning sessions logged in the last 30 days.'
-            : null,
+          text: `[Recent Learning Sessions${req.roadmapId ? ' (Selected Roadmap)' : ''}]\nNo learning sessions recorded in the last 30 days.`,
         };
       }
 
-      const lines = ['[Recent Learning Sessions]'];
+      const lines = [`[Recent Learning Sessions${req.roadmapId ? ' (Selected Roadmap)' : ''}]`];
       for (const s of sessions) {
         const dateStr = format(new Date(s.startedAt), 'yyyy-MM-dd');
         const skillLabel = s.skill?.title
           ? `${s.skill.title}${s.skill.category?.name ? ` (${s.skill.category.name})` : ''}`
           : 'Study session';
+        const roadmapTitle =
+          !req.roadmapId &&
+          s.skill?.category &&
+          'roadmap' in s.skill.category &&
+          s.skill.category.roadmap?.title
+            ? ` [Roadmap: ${s.skill.category.roadmap.title}]`
+            : '';
         let noteSuffix = '';
         if (includeNotes && 'notes' in s && typeof s.notes === 'string' && s.notes.trim()) {
           noteSuffix = ` — Note: ${s.notes.trim().slice(0, MAX_SESSION_NOTE_CHARS)}`;
         }
-        lines.push(`- ${dateStr}: ${s.durationMinutes} min on ${skillLabel}${noteSuffix}`);
+        lines.push(`- ${dateStr}: ${s.durationMinutes} min on ${skillLabel}${roadmapTitle}${noteSuffix}`);
+      }
+      if (hasMoreSessions) {
+        lines.push(`- ...additional sessions exist in the last 30 days (showing latest ${limit}).`);
       }
 
       return {
