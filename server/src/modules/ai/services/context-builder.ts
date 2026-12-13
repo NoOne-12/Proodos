@@ -1,4 +1,3 @@
-import { format } from 'date-fns/format';
 import { analyzeQueryIntent } from './context-intent';
 import {
   GoalsContextSource,
@@ -91,7 +90,8 @@ export class LearningContextBuilder {
     }
 
     const scopeLabel = req.roadmapId ? 'Selected Roadmap' : 'General Study (All Active Roadmaps)';
-    const metadataHeader = `[Context Metadata]\nReference Date: ${format(new Date(), 'yyyy-MM-dd')} | Scope: ${scopeLabel}`;
+    const referenceDate = new Date().toISOString().slice(0, 10);
+    const metadataHeader = `[Context Metadata]\nReference Date: ${referenceDate} | Scope: ${scopeLabel}`;
 
     const reservedForNote = availabilityNote ? availabilityNote.length + 2 : 0;
     const includeMetadata = maxChars >= reservedForNote + metadataHeader.length + 100;
