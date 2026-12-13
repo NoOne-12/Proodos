@@ -843,4 +843,273 @@ describe('Proodos AI Persistent Conversations API', () => {
     expect(systemPrompt).toContain('Recorded study pace: 20 min/day (7d avg) | 10 min/day (30d avg');
     expect(systemPrompt).toContain('Distinguish recorded study minutes (not skill-completion velocity)');
   });
+
+  it('16. enforces strict two-user isolation across conversation endpoints and AI context retrieval', async () => {
+    const USER_B = '55555555-5555-4555-8555-555555555555';
+    const CONV_B_ID = '66666666-6666-4666-8666-666666666666';
+    const now = new Date('2026-12-13T10:00:00Z');
+
+    const convA = {
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: ROADMAP_ID,
+      title: 'User A Secret Plan',
+      isTitleCustom: true,
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+    };
+    const convB = {
+      id: CONV_B_ID,
+      userId: USER_B,
+      roadmapId: null,
+      title: 'User B Plan',
+      isTitleCustom: true,
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+    };
+
+    mockedPrisma.conversation.findFirst.mockImplementation(async ({ where }: { where: { id: string; userId: string } }) => {
+      if (where.id === CONV_ID && where.userId === USER_A) return convA;
+      if (where.id === CONV_B_ID && where.userId === USER_B) return convB;
+      return null;
+    });
+    mockedPrisma.roadmap.findMany.mockImplementation(async ({ where }: { where: { userId: string } }) => {
+      if (where.userId === USER_A) {
+        return [{ title: 'User A Private Roadmap', dailyTargetMinutes: 60, categories: [] }];
+      }
+      return [];
+    });
+    mockedPrisma.learningSession.aggregate.mockResolvedValue({ _sum: { durationMinutes: 0 }, _count: { _all: 0 } });
+    mockedPrisma.learningSession.findMany.mockResolvedValue([]);
+    mockedPrisma.skill.groupBy.mockResolvedValue([]);
+    mockedPrisma.goal.findMany.mockImplementation(async ({ where }: { where: { userId: string } }) => {
+      if (where.userId === USER_A) {
+        return [{ title: 'User A Private Goal', type: 'COUNT', targetValue: 5, currentValue: 2, deadline: null, roadmap: null }];
+      }
+      return [];
+    });
+
+    // USER_B cannot read, rename, delete, or post to USER_A's conversation
+    const readDenied = await request(app)
+      .get(`/api/ai/conversations/${CONV_ID}`)
+      .set('Cookie', [`token=${makeAuthToken(USER_B)}`]);
+    expect(readDenied.status).toBe(404);
+
+    const renameDenied = await request(app)
+      .patch(`/api/ai/conversations/${CONV_ID}`)
+      .set('Cookie', [`token=${makeAuthToken(USER_B)}`])
+      .send({ title: 'Hijacked' });
+    expect(renameDenied.status).toBe(404);
+    expect(mockedPrisma.conversation.update).not.toHaveBeenCalled();
+
+    const deleteDenied = await request(app)
+      .delete(`/api/ai/conversations/${CONV_ID}`)
+      .set('Cookie', [`token=${makeAuthToken(USER_B)}`]);
+    expect(deleteDenied.status).toBe(404);
+    expect(mockedPrisma.conversation.delete).not.toHaveBeenCalled();
+
+    global.fetch = jest.fn();
+    const postDenied = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_B)}`])
+      .send({ content: 'Show me this conversation' });
+    expect(postDenied.status).toBe(404);
+    expect(global.fetch).not.toHaveBeenCalled();
+
+    // USER_B posting to USER_B's own conversation never leaks USER_A's roadmaps or goals
+    mockedPrisma.message.count.mockResolvedValue(1);
+    mockedPrisma.message.create
+      .mockResolvedValueOnce({ id: 'ub-u1', conversationId: CONV_B_ID, role: 'USER', status: 'PENDING', content: 'Show my roadmaps and goals', createdAt: now })
+      .mockResolvedValueOnce({ id: 'ub-a1', conversationId: CONV_B_ID, role: 'ASSISTANT', status: 'COMPLETED', content: 'No roadmaps or goals found.', createdAt: now });
+    mockedPrisma.message.findMany.mockResolvedValue([]);
+    mockedPrisma.message.update.mockResolvedValue({ id: 'ub-u1', conversationId: CONV_B_ID, role: 'USER', status: 'COMPLETED', content: 'Show my roadmaps and goals', createdAt: now });
+    mockedPrisma.conversation.update.mockResolvedValue(convB);
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: 'No roadmaps or goals found.' } }] }),
+    }) as jest.Mock;
+
+    const userBRes = await request(app)
+      .post(`/api/ai/conversations/${CONV_B_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_B)}`])
+      .send({ content: 'Show my roadmaps and goals' });
+    expect(userBRes.status).toBe(201);
+    const userBBody = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body as string);
+    const userBSystem = userBBody.messages[0].content as string;
+    expect(userBSystem).not.toContain('User A Private Roadmap');
+    expect(userBSystem).not.toContain('User A Private Goal');
+
+    // USER_A retains normal access
+    const userARead = await request(app)
+      .get(`/api/ai/conversations/${CONV_ID}`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`]);
+    expect(userARead.status).toBe(200);
+    expect(userARead.body.data.title).toBe('User A Secret Plan');
+  });
+
+  it('17. explicit roadmapId: null overrides conversation roadmap to General Study without mutating conversation', async () => {
+    const now = new Date('2026-12-13T10:00:00Z');
+    mockedPrisma.conversation.findFirst.mockResolvedValue({
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: ROADMAP_ID,
+      title: 'Scoped Conv',
+      isTitleCustom: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    mockedPrisma.roadmap.findMany.mockResolvedValue([
+      { title: 'General Roadmap A', dailyTargetMinutes: 30, categories: [] },
+    ]);
+    mockedPrisma.learningSession.aggregate.mockResolvedValue({ _sum: { durationMinutes: 0 }, _count: { _all: 0 } });
+    mockedPrisma.learningSession.findMany.mockResolvedValue([]);
+    mockedPrisma.skill.groupBy.mockResolvedValue([]);
+    mockedPrisma.goal.findMany.mockResolvedValue([]);
+    mockedPrisma.message.count.mockResolvedValue(1);
+    mockedPrisma.message.create
+      .mockResolvedValueOnce({ id: 'u17', conversationId: CONV_ID, role: 'USER', status: 'PENDING', content: 'Overview of all my roadmaps', createdAt: now })
+      .mockResolvedValueOnce({ id: 'a17', conversationId: CONV_ID, role: 'ASSISTANT', status: 'COMPLETED', content: 'Here is your overview.', createdAt: now });
+    mockedPrisma.message.findMany.mockResolvedValue([]);
+    mockedPrisma.message.update.mockResolvedValue({ id: 'u17', conversationId: CONV_ID, role: 'USER', status: 'COMPLETED', content: 'Overview of all my roadmaps', createdAt: now });
+    mockedPrisma.conversation.update.mockResolvedValue({
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: ROADMAP_ID,
+      title: 'Scoped Conv',
+      isTitleCustom: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: 'Here is your overview.' } }] }),
+    }) as jest.Mock;
+
+    const res = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ content: 'Overview of all my roadmaps', roadmapId: null });
+
+    expect(res.status).toBe(201);
+    const body = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body as string);
+    expect(body.messages[0].content).toContain('Scope: General Study (All Active Roadmaps)');
+    expect(body.messages[0].content).toContain('General Roadmap A');
+    expect(mockedPrisma.conversation.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.not.objectContaining({ roadmap: expect.anything(), roadmapId: null }),
+      })
+    );
+  });
+
+  it('18. passes chronological COMPLETED prior messages to provider without PENDING/FAILED or duplicate current message', async () => {
+    const now = new Date('2026-12-13T10:00:00Z');
+    mockedPrisma.conversation.findFirst.mockResolvedValue({
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: null,
+      title: 'History Order',
+      isTitleCustom: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    mockedPrisma.roadmap.findMany.mockResolvedValue([]);
+    mockedPrisma.learningSession.aggregate.mockResolvedValue({ _sum: { durationMinutes: 0 }, _count: { _all: 0 } });
+    mockedPrisma.learningSession.findMany.mockResolvedValue([]);
+    mockedPrisma.skill.groupBy.mockResolvedValue([]);
+    mockedPrisma.goal.findMany.mockResolvedValue([]);
+    mockedPrisma.message.count.mockResolvedValue(2);
+    mockedPrisma.message.create
+      .mockResolvedValueOnce({ id: 'u-curr', conversationId: CONV_ID, role: 'USER', status: 'PENDING', content: 'Current question', createdAt: now })
+      .mockResolvedValueOnce({ id: 'a-curr', conversationId: CONV_ID, role: 'ASSISTANT', status: 'COMPLETED', content: 'Current answer', createdAt: now });
+    mockedPrisma.message.findMany.mockResolvedValue([
+      { role: 'USER', content: 'First question' },
+      { role: 'ASSISTANT', content: 'First answer' },
+    ]);
+    mockedPrisma.message.update.mockResolvedValue({ id: 'u-curr', conversationId: CONV_ID, role: 'USER', status: 'COMPLETED', content: 'Current question', createdAt: now });
+    mockedPrisma.conversation.update.mockResolvedValue({ id: CONV_ID, userId: USER_A, roadmapId: null, title: 'History Order', isTitleCustom: true, createdAt: now, updatedAt: now });
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: 'Current answer' } }] }),
+    }) as jest.Mock;
+
+    const res = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ content: 'Current question' });
+
+    expect(res.status).toBe(201);
+    expect(mockedPrisma.message.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          conversationId: CONV_ID,
+          id: { not: 'u-curr' },
+          status: 'COMPLETED',
+        }),
+        orderBy: { createdAt: 'asc' },
+      })
+    );
+
+    const body = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body as string);
+    expect(body.messages.slice(1)).toEqual([
+      { role: 'user', content: 'First question' },
+      { role: 'assistant', content: 'First answer' },
+      { role: 'user', content: 'Current question' },
+    ]);
+  });
+
+  it('19. enforces rate limiting (429) on POST /api/ai/conversations/:id/messages without calling provider', async () => {
+    const now = new Date('2026-12-13T10:00:00Z');
+    mockedPrisma.conversation.findFirst.mockResolvedValue({
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: null,
+      title: 'Rate Limit',
+      isTitleCustom: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    mockedPrisma.roadmap.findMany.mockResolvedValue([]);
+    mockedPrisma.learningSession.aggregate.mockResolvedValue({ _sum: { durationMinutes: 0 }, _count: { _all: 0 } });
+    mockedPrisma.learningSession.findMany.mockResolvedValue([]);
+    mockedPrisma.skill.groupBy.mockResolvedValue([]);
+    mockedPrisma.goal.findMany.mockResolvedValue([]);
+    mockedPrisma.message.count.mockResolvedValue(1);
+    mockedPrisma.message.findMany.mockResolvedValue([]);
+    mockedPrisma.message.create.mockImplementation(async ({ data }: { data: { role: string; content: string } }) => ({
+      id: `msg-${Math.random()}`,
+      conversationId: CONV_ID,
+      role: data.role,
+      status: 'COMPLETED',
+      content: data.content,
+      createdAt: now,
+    }));
+    mockedPrisma.message.update.mockResolvedValue({ id: 'u', status: 'COMPLETED' });
+    mockedPrisma.conversation.update.mockResolvedValue({ id: CONV_ID, userId: USER_A, roadmapId: null, title: 'Rate Limit', isTitleCustom: true, createdAt: now, updatedAt: now });
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: 'OK' } }] }),
+    }) as jest.Mock;
+
+    for (let i = 0; i < 20; i++) {
+      const okRes = await request(app)
+        .post(`/api/ai/conversations/${CONV_ID}/messages`)
+        .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+        .send({ content: `Ping ${i}` });
+      expect(okRes.status).toBe(201);
+    }
+
+    const callsBeforeLimit = (global.fetch as jest.Mock).mock.calls.length;
+    const limitedRes = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ content: 'Ping 21' });
+
+    expect(limitedRes.status).toBe(429);
+    expect((global.fetch as jest.Mock).mock.calls.length).toBe(callsBeforeLimit);
+  });
 });
