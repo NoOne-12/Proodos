@@ -4,6 +4,8 @@ export interface QueryIntent {
   goals: boolean;
   sessions: boolean;
   includeSessionNotes: boolean;
+  skillHelp: boolean;
+  planning: boolean;
   isAmbiguous: boolean;
   tokens: string[];
 }
