@@ -14,6 +14,15 @@ const MAX_SESSION_NOTE_CHARS = 120;
 const MAX_SKILL_DESCRIPTION_CHARS = 160;
 const MAX_SKILL_NOTE_CHARS = 120;
 const MAX_FOCUS_SKILLS = 3;
+const MS_PER_DAY = 86_400_000;
+
+function formatUtcDate(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function getUtcDayTimestamp(date: Date): number {
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+}
 
 const QUERY_STOPWORDS = new Set([
   'a', 'an', 'and', 'are', 'can', 'do', 'for', 'how', 'i', 'in', 'is', 'it',
@@ -211,12 +220,10 @@ export class RoadmapStructureContextSource implements ContextSourceProvider {
 
         if (roadmap.targetDate) {
           const targetDateObj = new Date(roadmap.targetDate);
-          const targetDateStr = format(targetDateObj, 'yyyy-MM-dd');
-          const todayStart = startOfDay(new Date());
-          const targetStart = startOfDay(targetDateObj);
-          const daysRemaining = Math.round(
-            (targetStart.getTime() - todayStart.getTime()) / (1000 * 60 * 60 * 24)
-          );
+          const targetDateStr = formatUtcDate(targetDateObj);
+          const todayUtcMs = getUtcDayTimestamp(new Date());
+          const targetUtcMs = getUtcDayTimestamp(targetDateObj);
+          const daysRemaining = Math.round((targetUtcMs - todayUtcMs) / MS_PER_DAY);
 
           if (daysRemaining < 0) {
             lines.push(`Target date: ${targetDateStr} (overdue by ${Math.abs(daysRemaining)} day(s))`);
@@ -573,7 +580,7 @@ export class GoalsContextSource implements ContextSourceProvider {
       const lines = ['[Active Goals]'];
       for (const goal of goals) {
         const deadlineStr = goal.deadline
-          ? `, due ${format(new Date(goal.deadline), 'yyyy-MM-dd')}`
+          ? `, due ${formatUtcDate(new Date(goal.deadline))}`
           : '';
         const scopeTag = goal.roadmap?.title ? `[${goal.roadmap.title}]` : '[Global]';
         lines.push(
