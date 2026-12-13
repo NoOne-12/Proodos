@@ -49,10 +49,29 @@ describe('Proodos AI Context Retrieval Foundation (Milestone 2.2.1)', () => {
   });
 
   describe('analyzeQueryIntent', () => {
-    it('avoids accidental substring matching on unrelated words like status or state', () => {
+    it('avoids accidental substring matching and broad words like which or left', () => {
       const intent = analyzeQueryIntent('What is the current status of this state machine?');
       expect(intent.progress).toBe(false);
       expect(intent.isAmbiguous).toBe(true);
+
+      const broad = analyzeQueryIntent('Which one was left on the table?');
+      expect(broad.roadmap).toBe(false);
+      expect(broad.progress).toBe(false);
+      expect(broad.goals).toBe(false);
+      expect(broad.sessions).toBe(false);
+      expect(broad.isAmbiguous).toBe(true);
+    });
+
+    it('detects high-signal completion, deadline, and study history keywords', () => {
+      const completionIntent = analyzeQueryIntent('What is done and what is remaining or overdue?');
+      expect(completionIntent.progress).toBe(true);
+      expect(completionIntent.isAmbiguous).toBe(false);
+
+      const dueIntent = analyzeQueryIntent('When is my target due?');
+      expect(dueIntent.goals).toBe(true);
+
+      const studiedIntent = analyzeQueryIntent('What have I studied yesterday?');
+      expect(studiedIntent.sessions).toBe(true);
     });
 
     it('supports multiple combined intents in a single question', () => {
@@ -205,9 +224,11 @@ describe('Proodos AI Context Retrieval Foundation (Milestone 2.2.1)', () => {
     });
 
     it('preserves base assistant instructions and caps retrieved context to remaining budget', async () => {
-      const maxSystemChars = 1200;
+      const maxSystemChars = 2000;
       const base = buildBaseAssistantInstructions();
       const budget = calculateAvailableContextBudget(maxSystemChars);
+
+      expect(calculateAvailableContextBudget(4000)).toBeGreaterThanOrEqual(2500);
 
       const builder = new LearningContextBuilder([
         {
@@ -242,6 +263,245 @@ describe('Proodos AI Context Retrieval Foundation (Milestone 2.2.1)', () => {
 
       expect(fullPrompt).toContain(base);
       expect(fullPrompt.length).toBeLessThanOrEqual(maxSystemChars);
+      expect(result.contextText).toContain('[Context Metadata]');
+      expect(result.contextText).toContain('... [truncated]');
+    });
+
+    it('reports independent empty states per source without conflating them with errors', async () => {
+      mockedPrisma.roadmap.findMany.mockResolvedValue([]);
+      mockedPrisma.learningSession.aggregate.mockResolvedValue({
+        _sum: { durationMinutes: 0 },
+        _count: { _all: 0 },
+      });
+      mockedPrisma.learningSession.findMany.mockResolvedValue([]);
+      mockedPrisma.skill.groupBy.mockResolvedValue([]);
+      mockedPrisma.goal.findMany.mockResolvedValue([]);
+
+      const intent = analyzeQueryIntent('Show my roadmap, progress, goals, and sessions');
+      const req = { userId: USER_ID, roadmapId: null, query: 'test', intent };
+
+      const [rm, prog, goals, sess] = await Promise.all([
+        new RoadmapStructureContextSource().fetchContext(req),
+        new ProgressSummaryContextSource().fetchContext(req),
+        new GoalsContextSource().fetchContext(req),
+        new LearningSessionsContextSource().fetchContext(req),
+      ]);
+
+      expect(rm.status).toBe('EMPTY');
+      expect(rm.text).toContain('No active roadmaps found.');
+      expect(prog.status).toBe('EMPTY');
+      expect(prog.text).toContain('No learning sessions or skills recorded yet.');
+      expect(goals.status).toBe('EMPTY');
+      expect(goals.text).toContain('No active goals recorded.');
+      expect(sess.status).toBe('EMPTY');
+      expect(sess.text).toContain('No learning sessions recorded in the last 30 days.');
+    });
+
+    it('tags global goals and identifies session roadmaps in General Study mode', async () => {
+      mockedPrisma.goal.findMany.mockResolvedValue([
+        {
+          title: 'Study 5h/week',
+          type: 'WEEKLY_MINUTES',
+          targetValue: 300,
+          currentValue: 120,
+          deadline: null,
+          roadmap: null,
+        },
+        {
+          title: 'Finish Backend',
+          type: 'ROADMAP_COMPLETION',
+          targetValue: 10,
+          currentValue: 4,
+          deadline: new Date('2026-12-20T00:00:00Z'),
+          roadmap: { title: 'Backend' },
+        },
+      ]);
+      mockedPrisma.learningSession.findMany.mockResolvedValue([
+        {
+          startedAt: new Date('2026-12-12T10:00:00Z'),
+          durationMinutes: 45,
+          skill: {
+            title: 'Indexes',
+            category: { name: 'PostgreSQL', roadmap: { title: 'Backend' } },
+          },
+        },
+      ]);
+
+      const intent = analyzeQueryIntent('Show my goals and recent sessions');
+      const goalsRes = await new GoalsContextSource().fetchContext({
+        userId: USER_ID,
+        roadmapId: null,
+        intent,
+      });
+      const sessRes = await new LearningSessionsContextSource().fetchContext({
+        userId: USER_ID,
+        roadmapId: null,
+        intent,
+      });
+
+      expect(goalsRes.text).toContain('Study 5h/week [Global]');
+      expect(goalsRes.text).toContain('Finish Backend [Backend]');
+      expect(sessRes.text).toContain('[Roadmap: Backend]');
+    });
+
+    it('uses reliable N+1 detection so exact limits do not falsely report truncation', async () => {
+      const makeRoadmap = (i: number) => ({
+        title: `Roadmap ${i}`,
+        dailyTargetMinutes: 30,
+        categories: [],
+      });
+
+      // Exactly 3 roadmaps -> no truncation note
+      mockedPrisma.roadmap.findMany.mockResolvedValueOnce([makeRoadmap(1), makeRoadmap(2), makeRoadmap(3)]);
+      const exactRes = await new RoadmapStructureContextSource().fetchContext({
+        userId: USER_ID,
+        roadmapId: null,
+        intent: analyzeQueryIntent('Show my roadmaps'),
+      });
+      expect(exactRes.text).not.toContain('additional active roadmaps');
+
+      // 4 roadmaps returned (limit 3 + 1) -> truncation note shown
+      mockedPrisma.roadmap.findMany.mockResolvedValueOnce([
+        makeRoadmap(1),
+        makeRoadmap(2),
+        makeRoadmap(3),
+        makeRoadmap(4),
+      ]);
+      const moreRes = await new RoadmapStructureContextSource().fetchContext({
+        userId: USER_ID,
+        roadmapId: null,
+        intent: analyzeQueryIntent('Show my roadmaps'),
+      });
+      expect(moreRes.text).toContain('additional active roadmaps exist');
+    });
+
+    it('detects skillHelp and planning intents without breaking ambiguous queries', () => {
+      const helpIntent = analyzeQueryIntent('I am stuck, can you break down this skill and suggest exercises?');
+      expect(helpIntent.skillHelp).toBe(true);
+      expect(helpIntent.isAmbiguous).toBe(false);
+
+      const planIntent = analyzeQueryIntent('Is my daily schedule realistic for my deadline?');
+      expect(planIntent.planning).toBe(true);
+      expect(planIntent.goals).toBe(true);
+      expect(planIntent.isAmbiguous).toBe(false);
+
+      const ambiguous = analyzeQueryIntent('Hello there');
+      expect(ambiguous.skillHelp).toBe(false);
+      expect(ambiguous.planning).toBe(false);
+      expect(ambiguous.isAmbiguous).toBe(true);
+    });
+
+    it('excludes Skill.notes by default and retrieves them only when explicitly requested', async () => {
+      mockedPrisma.roadmap.findFirst.mockResolvedValue({
+        id: ROADMAP_ID,
+        title: 'Backend',
+        description: null,
+        status: 'ACTIVE',
+        dailyTargetMinutes: 45,
+        targetDate: null,
+        categories: [
+          {
+            name: 'Databases',
+            skills: [
+              {
+                title: 'PostgreSQL Indexing',
+                status: 'IN_PROGRESS',
+                estimatedMinutes: 60,
+                description: 'Learn B-Tree and GIN indexes',
+                resourceUrl: 'https://www.postgresql.org/docs/current/indexes.html',
+                notes: 'Personal reflection: B-tree vs hash index confused me.',
+              },
+            ],
+          },
+        ],
+      });
+
+      const source = new RoadmapStructureContextSource();
+
+      const withoutNotes = await source.fetchContext({
+        userId: USER_ID,
+        roadmapId: ROADMAP_ID,
+        query: 'I am stuck on PostgreSQL Indexing, any resources?',
+        intent: analyzeQueryIntent('I am stuck on PostgreSQL Indexing, any resources?'),
+      });
+      const firstSkillSelect =
+        mockedPrisma.roadmap.findFirst.mock.calls[0][0].select.categories.select.skills.select;
+      expect(firstSkillSelect.notes).toBeUndefined();
+      expect(withoutNotes.text).toContain('User-recorded resource URL (unverified): https://www.postgresql.org/docs/current/indexes.html');
+      expect(withoutNotes.text).toContain('Description: Learn B-Tree and GIN indexes');
+      expect(withoutNotes.text).not.toContain('Personal reflection:');
+
+      const withNotes = await source.fetchContext({
+        userId: USER_ID,
+        roadmapId: ROADMAP_ID,
+        query: 'What did I write in my skill notes for PostgreSQL Indexing?',
+        intent: analyzeQueryIntent('What did I write in my skill notes for PostgreSQL Indexing?'),
+      });
+      const secondSkillSelect =
+        mockedPrisma.roadmap.findFirst.mock.calls[1][0].select.categories.select.skills.select;
+      expect(secondSkillSelect.notes).toBe(true);
+      expect(withNotes.text).toContain('User Notes: Personal reflection: B-tree vs hash index confused me.');
+    });
+
+    it('surfaces multiple IN_PROGRESS skills, ordered categories, and partial/missing/past targetDate math', async () => {
+      const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      mockedPrisma.roadmap.findFirst.mockResolvedValueOnce({
+        id: ROADMAP_ID,
+        title: 'Fullstack',
+        description: null,
+        status: 'ACTIVE',
+        dailyTargetMinutes: 30,
+        targetDate: yesterday,
+        categories: [
+          {
+            name: 'Frontend',
+            skills: [
+              { title: 'HTML', status: 'COMPLETED', estimatedMinutes: 30, description: null, resourceUrl: null },
+              { title: 'React Hooks', status: 'IN_PROGRESS', estimatedMinutes: 90, description: 'State & effects', resourceUrl: null },
+            ],
+          },
+          {
+            name: 'Backend',
+            skills: [
+              { title: 'REST APIs', status: 'IN_PROGRESS', estimatedMinutes: null, description: null, resourceUrl: null },
+              { title: 'Auth', status: 'NOT_STARTED', estimatedMinutes: 60, description: null, resourceUrl: null },
+            ],
+          },
+        ],
+      });
+
+      const res = await new RoadmapStructureContextSource().fetchContext({
+        userId: USER_ID,
+        roadmapId: ROADMAP_ID,
+        query: 'What should I study next?',
+        intent: analyzeQueryIntent('What should I study next?'),
+      });
+
+      expect(res.text).toContain('Categories (in order): 1. Frontend (1/2, 1 in progress) | 2. Backend (0/2, 1 in progress)');
+      expect(res.text).toContain('Remaining workload (estimated): 150 min across 2/3 remaining skills (1 without estimates)');
+      expect(res.text).toContain('overdue by 1 day(s)');
+      expect(res.text).toContain('React Hooks (Frontend, #2/2) | Status: IN_PROGRESS | Est: 90 min');
+      expect(res.text).toContain('REST APIs (Backend, #1/2) | Status: IN_PROGRESS | Est: unestimated');
+    });
+
+    it('computes 7-day and 30-day recorded study pace in ProgressSummaryContextSource', async () => {
+      const now = new Date();
+      mockedPrisma.learningSession.aggregate
+        .mockResolvedValueOnce({ _sum: { durationMinutes: 30 } })
+        .mockResolvedValueOnce({ _sum: { durationMinutes: 210 }, _count: { _all: 4 } })
+        .mockResolvedValueOnce({ _sum: { durationMinutes: 600 }, _count: { _all: 10 } });
+      mockedPrisma.learningSession.findMany.mockResolvedValue([{ startedAt: now }]);
+      mockedPrisma.skill.groupBy.mockResolvedValue([
+        { status: 'IN_PROGRESS', _count: { _all: 1 } },
+      ]);
+
+      const res = await new ProgressSummaryContextSource().fetchContext({
+        userId: USER_ID,
+        roadmapId: ROADMAP_ID,
+        intent: analyzeQueryIntent('Is my study pace realistic?'),
+      });
+
+      expect(res.text).toContain('Recorded study pace: 30 min/day (7d avg) | 20 min/day (30d avg, 600 min/active study day)');
     });
   });
 });
