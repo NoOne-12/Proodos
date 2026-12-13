@@ -11,6 +11,17 @@ jest.mock('../lib/prisma', () => ({
     $transaction: jest.fn(),
     roadmap: {
       findFirst: jest.fn(),
+      findMany: jest.fn(),
+    },
+    learningSession: {
+      aggregate: jest.fn(),
+      findMany: jest.fn(),
+    },
+    skill: {
+      groupBy: jest.fn(),
+    },
+    goal: {
+      findMany: jest.fn(),
     },
     conversation: {
       create: jest.fn(),
@@ -32,7 +43,10 @@ jest.mock('../lib/prisma', () => ({
 
 const mockedPrisma = prisma as unknown as {
   $transaction: jest.Mock;
-  roadmap: { findFirst: jest.Mock };
+  roadmap: { findFirst: jest.Mock; findMany: jest.Mock };
+  learningSession: { aggregate: jest.Mock; findMany: jest.Mock };
+  skill: { groupBy: jest.Mock };
+  goal: { findMany: jest.Mock };
   conversation: {
     create: jest.Mock;
     findMany: jest.Mock;
@@ -504,5 +518,329 @@ describe('Proodos AI Persistent Conversations API', () => {
     });
     expect(output.droppedMessageCount).toBeGreaterThan(0);
     expect(output.messages.length).toBeLessThanOrEqual(4);
+  });
+
+  it('13. delivers grounding instructions, Reference Date, Scope, and multi-intent context to AI provider', async () => {
+    const now = new Date('2026-12-13T10:00:00Z');
+    mockedPrisma.conversation.findFirst.mockResolvedValue({
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: ROADMAP_ID,
+      title: 'Backend Coaching',
+      isTitleCustom: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+    mockedPrisma.roadmap.findFirst
+      .mockResolvedValueOnce({ id: OTHER_ROADMAP_ID }) // assertRoadmapOwnership for message override
+      .mockResolvedValueOnce({
+        id: OTHER_ROADMAP_ID,
+        title: 'System Design',
+        description: 'Distributed systems path',
+        status: 'ACTIVE',
+        dailyTargetMinutes: 45,
+        targetDate: new Date('2026-12-25T00:00:00Z'),
+        categories: [
+          {
+            name: 'Caching',
+            skills: [
+              { title: 'Redis Basics', status: 'COMPLETED', estimatedMinutes: 60 },
+              { title: 'Cache Invalidation', status: 'IN_PROGRESS', estimatedMinutes: 90 },
+            ],
+          },
+        ],
+      });
+    mockedPrisma.learningSession.aggregate
+      .mockResolvedValueOnce({ _sum: { durationMinutes: 30 } })
+      .mockResolvedValueOnce({ _sum: { durationMinutes: 120 }, _count: { _all: 3 } })
+      .mockResolvedValueOnce({ _sum: { durationMinutes: 240 }, _count: { _all: 6 } });
+    mockedPrisma.learningSession.findMany
+      .mockResolvedValueOnce([{ startedAt: now }])
+      .mockResolvedValueOnce([
+        {
+          startedAt: now,
+          durationMinutes: 30,
+          skill: { title: 'Cache Invalidation', category: { name: 'Caching' } },
+        },
+      ]);
+    mockedPrisma.skill.groupBy.mockResolvedValue([
+      { status: 'COMPLETED', _count: { _all: 1 } },
+      { status: 'IN_PROGRESS', _count: { _all: 1 } },
+    ]);
+    mockedPrisma.goal.findMany.mockResolvedValue([
+      {
+        title: 'Finish Caching',
+        type: 'ROADMAP_COMPLETION',
+        targetValue: 2,
+        currentValue: 1,
+        deadline: new Date('2026-12-20T00:00:00Z'),
+        roadmap: { title: 'System Design' },
+      },
+    ]);
+    mockedPrisma.message.count.mockResolvedValue(0);
+    mockedPrisma.message.create
+      .mockResolvedValueOnce({
+        id: 'user-msg-13',
+        conversationId: CONV_ID,
+        role: 'USER',
+        status: 'PENDING',
+        content: 'How is my roadmap progress and goal deadline?',
+        createdAt: now,
+      })
+      .mockResolvedValueOnce({
+        id: 'asst-msg-13',
+        conversationId: CONV_ID,
+        role: 'ASSISTANT',
+        status: 'COMPLETED',
+        content: 'You are at 50% in System Design with Cache Invalidation in progress.',
+        createdAt: now,
+      });
+    mockedPrisma.conversation.update.mockResolvedValue({
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: ROADMAP_ID,
+      title: 'How is my roadmap progress and goal deadline?',
+      isTitleCustom: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+    mockedPrisma.message.findMany.mockResolvedValue([]);
+    mockedPrisma.message.update.mockResolvedValue({
+      id: 'user-msg-13',
+      conversationId: CONV_ID,
+      role: 'USER',
+      status: 'COMPLETED',
+      content: 'How is my roadmap progress and goal deadline?',
+      createdAt: now,
+    });
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            message: {
+              content: 'You are at 50% in System Design with Cache Invalidation in progress.',
+            },
+          },
+        ],
+      }),
+    }) as jest.Mock;
+
+    const res = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({
+        content: 'How is my roadmap progress and goal deadline?',
+        roadmapId: OTHER_ROADMAP_ID,
+      });
+
+    expect(res.status).toBe(201);
+    const fetchCallBody = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body as string);
+    const systemPrompt = fetchCallBody.messages[0].content as string;
+
+    expect(systemPrompt).toContain('strictly read-only');
+    expect(systemPrompt).toContain('Reference Date:');
+    expect(systemPrompt).toContain('Scope: Selected Roadmap');
+    expect(systemPrompt).toContain('[Selected Roadmap: System Design]');
+    expect(systemPrompt).toContain('Cache Invalidation (Caching)');
+    expect(systemPrompt).toContain('Finish Caching [System Design]');
+  });
+
+  it('14. passes [Context Availability Note] to provider when one context source fails', async () => {
+    const now = new Date('2026-12-13T10:00:00Z');
+    mockedPrisma.conversation.findFirst.mockResolvedValue({
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: null,
+      title: 'General Study',
+      isTitleCustom: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    mockedPrisma.roadmap.findMany.mockResolvedValue([]);
+    mockedPrisma.learningSession.aggregate.mockResolvedValue({
+      _sum: { durationMinutes: 0 },
+      _count: { _all: 0 },
+    });
+    mockedPrisma.learningSession.findMany.mockResolvedValue([]);
+    mockedPrisma.skill.groupBy.mockResolvedValue([]);
+    mockedPrisma.goal.findMany.mockRejectedValue(new Error('Goals table timeout'));
+    mockedPrisma.message.count.mockResolvedValue(1);
+    mockedPrisma.message.create
+      .mockResolvedValueOnce({
+        id: 'user-msg-14',
+        conversationId: CONV_ID,
+        role: 'USER',
+        status: 'PENDING',
+        content: 'What are my goals?',
+        createdAt: now,
+      })
+      .mockResolvedValueOnce({
+        id: 'asst-msg-14',
+        conversationId: CONV_ID,
+        role: 'ASSISTANT',
+        status: 'COMPLETED',
+        content: 'Your goals data is temporarily unavailable.',
+        createdAt: now,
+      });
+    mockedPrisma.conversation.update.mockResolvedValue({
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: null,
+      title: 'General Study',
+      isTitleCustom: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    mockedPrisma.message.findMany.mockResolvedValue([]);
+    mockedPrisma.message.update.mockResolvedValue({
+      id: 'user-msg-14',
+      conversationId: CONV_ID,
+      role: 'USER',
+      status: 'COMPLETED',
+      content: 'What are my goals?',
+      createdAt: now,
+    });
+
+    const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: 'Your goals data is temporarily unavailable.' } }],
+      }),
+    }) as jest.Mock;
+
+    const res = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({ content: 'What are my goals?' });
+
+    consoleSpy.mockRestore();
+
+    expect(res.status).toBe(201);
+    const fetchCallBody = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body as string);
+    const systemPrompt = fetchCallBody.messages[0].content as string;
+    expect(systemPrompt).toContain('temporarily unavailable (goals)');
+  });
+
+  it('15. delivers roadmap categories, focus skill details, workload math, and read-only rules without DB mutations', async () => {
+    const now = new Date('2026-12-13T10:00:00Z');
+    const futureTarget = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000);
+
+    mockedPrisma.conversation.findFirst.mockResolvedValue({
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: ROADMAP_ID,
+      title: 'Roadmap Planning',
+      isTitleCustom: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    mockedPrisma.roadmap.findFirst
+      .mockResolvedValueOnce({ id: ROADMAP_ID })
+      .mockResolvedValueOnce({
+        id: ROADMAP_ID,
+        title: 'Backend Engineering',
+        description: null,
+        status: 'ACTIVE',
+        dailyTargetMinutes: 30,
+        targetDate: futureTarget,
+        categories: [
+          {
+            name: 'Databases',
+            skills: [
+              {
+                title: 'SQL Joins',
+                status: 'COMPLETED',
+                estimatedMinutes: 45,
+                description: 'Inner and outer joins',
+                resourceUrl: null,
+              },
+              {
+                title: 'PostgreSQL Indexing',
+                status: 'NOT_STARTED',
+                estimatedMinutes: 100,
+                description: 'B-Tree and composite indexes',
+                resourceUrl: 'https://www.postgresql.org/docs/current/indexes.html',
+              },
+            ],
+          },
+        ],
+      });
+    mockedPrisma.learningSession.aggregate
+      .mockResolvedValueOnce({ _sum: { durationMinutes: 0 } })
+      .mockResolvedValueOnce({ _sum: { durationMinutes: 140 }, _count: { _all: 3 } })
+      .mockResolvedValueOnce({ _sum: { durationMinutes: 300 }, _count: { _all: 6 } });
+    mockedPrisma.learningSession.findMany
+      .mockResolvedValueOnce([{ startedAt: now }])
+      .mockResolvedValueOnce([]);
+    mockedPrisma.skill.groupBy.mockResolvedValue([
+      { status: 'COMPLETED', _count: { _all: 1 } },
+      { status: 'NOT_STARTED', _count: { _all: 1 } },
+    ]);
+    mockedPrisma.goal.findMany.mockResolvedValue([]);
+    mockedPrisma.message.count.mockResolvedValue(1);
+    mockedPrisma.message.create
+      .mockResolvedValueOnce({
+        id: 'user-msg-15',
+        conversationId: CONV_ID,
+        role: 'USER',
+        status: 'PENDING',
+        content: 'Is my schedule realistic and what resource do I have for PostgreSQL Indexing?',
+        createdAt: now,
+      })
+      .mockResolvedValueOnce({
+        id: 'asst-msg-15',
+        conversationId: CONV_ID,
+        role: 'ASSISTANT',
+        status: 'COMPLETED',
+        content: 'Based on your recorded pace and estimates...',
+        createdAt: now,
+      });
+    mockedPrisma.conversation.update.mockResolvedValue({
+      id: CONV_ID,
+      userId: USER_A,
+      roadmapId: ROADMAP_ID,
+      title: 'Roadmap Planning',
+      isTitleCustom: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    mockedPrisma.message.findMany.mockResolvedValue([]);
+    mockedPrisma.message.update.mockResolvedValue({
+      id: 'user-msg-15',
+      conversationId: CONV_ID,
+      role: 'USER',
+      status: 'COMPLETED',
+      content: 'Is my schedule realistic and what resource do I have for PostgreSQL Indexing?',
+      createdAt: now,
+    });
+
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: 'Based on your recorded pace and estimates...' } }],
+      }),
+    }) as jest.Mock;
+
+    const res = await request(app)
+      .post(`/api/ai/conversations/${CONV_ID}/messages`)
+      .set('Cookie', [`token=${makeAuthToken(USER_A)}`])
+      .send({
+        content: 'Is my schedule realistic and what resource do I have for PostgreSQL Indexing?',
+        roadmapId: ROADMAP_ID,
+      });
+
+    expect(res.status).toBe(201);
+    const fetchCallBody = JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body as string);
+    const systemPrompt = fetchCallBody.messages[0].content as string;
+
+    expect(systemPrompt).toContain('Categories (in order): 1. Databases (1/2)');
+    expect(systemPrompt).toContain('[Focus Skill Details]');
+    expect(systemPrompt).toContain('PostgreSQL Indexing (Databases, #2/2) | Status: NOT_STARTED | Est: 100 min');
+    expect(systemPrompt).toContain('User-recorded resource URL (unverified): https://www.postgresql.org/docs/current/indexes.html');
+    expect(systemPrompt).toContain('Recorded study pace: 20 min/day (7d avg) | 10 min/day (30d avg');
+    expect(systemPrompt).toContain('Distinguish recorded study minutes (not skill-completion velocity)');
   });
 });
