@@ -44,6 +44,12 @@ const PROGRESS_WORDS = new Set([
   'completed',
   'completion',
   'pace',
+  'done',
+  'finished',
+  'finish',
+  'remaining',
+  'incomplete',
+  'overdue',
 ]);
 
 const GOALS_WORDS = new Set([
@@ -57,6 +63,7 @@ const GOALS_WORDS = new Set([
   'milestones',
   'objective',
   'objectives',
+  'due',
 ]);
 
 const SESSION_WORDS = new Set([
@@ -69,6 +76,7 @@ const SESSION_WORDS = new Set([
   'logged',
   'log',
   'yesterday',
+  'studied',
 ]);
 
 const SESSION_NOTES_WORDS = new Set([
@@ -81,6 +89,52 @@ const SESSION_NOTES_WORDS = new Set([
   'takeaway',
   'takeaways',
   'journal',
+]);
+
+const SKILL_HELP_WORDS = new Set([
+  'stuck',
+  'explain',
+  'understand',
+  'break',
+  'breakdown',
+  'exercise',
+  'exercises',
+  'practice',
+  'prerequisite',
+  'prerequisites',
+  'resource',
+  'resources',
+  'tutorial',
+  'docs',
+  'documentation',
+  'link',
+  'links',
+  'url',
+  'difficult',
+  'hard',
+  'confused',
+  'overwhelmed',
+  'task',
+  'tasks',
+  'project',
+  'projects',
+  'quiz',
+]);
+
+const PLANNING_WORDS = new Set([
+  'realistic',
+  'schedule',
+  'achievable',
+  'pace',
+  'target',
+  'deadline',
+  'deadlines',
+  'adjust',
+  'change',
+  'enough',
+  'feasible',
+  'feasibility',
+  'timeline',
 ]);
 
 /**
@@ -114,8 +168,17 @@ export function analyzeQueryIntent(query?: string): QueryIntent {
   const goals = hasAny(GOALS_WORDS);
   const sessions = hasAny(SESSION_WORDS);
   const includeSessionNotes = hasAny(SESSION_NOTES_WORDS);
+  const skillHelp = hasAny(SKILL_HELP_WORDS);
+  const planning = hasAny(PLANNING_WORDS);
 
-  const isAmbiguous = !roadmap && !progress && !goals && !sessions && !includeSessionNotes;
+  const isAmbiguous =
+    !roadmap &&
+    !progress &&
+    !goals &&
+    !sessions &&
+    !includeSessionNotes &&
+    !skillHelp &&
+    !planning;
 
   return {
     roadmap,
@@ -123,6 +186,8 @@ export function analyzeQueryIntent(query?: string): QueryIntent {
     goals,
     sessions: sessions || includeSessionNotes,
     includeSessionNotes,
+    skillHelp,
+    planning,
     isAmbiguous,
     tokens,
   };
