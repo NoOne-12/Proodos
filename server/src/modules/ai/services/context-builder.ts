@@ -1,3 +1,4 @@
+import { format } from 'date-fns/format';
 import { analyzeQueryIntent } from './context-intent';
 import {
   GoalsContextSource,
@@ -89,8 +90,17 @@ export class LearningContextBuilder {
       availabilityNote = `[Context Availability Note]\nSome learning data is temporarily unavailable (${unavailableSources.join(', ')}). Do not assume the user has no data in those areas.`;
     }
 
+    const scopeLabel = req.roadmapId ? 'Selected Roadmap' : 'General Study (All Active Roadmaps)';
+    const metadataHeader = `[Context Metadata]\nReference Date: ${format(new Date(), 'yyyy-MM-dd')} | Scope: ${scopeLabel}`;
+
     const reservedForNote = availabilityNote ? availabilityNote.length + 2 : 0;
-    const sectionBudget = Math.max(0, maxChars - reservedForNote);
+    const includeMetadata = maxChars >= reservedForNote + metadataHeader.length + 100;
+    const reservedForMetadata = includeMetadata ? metadataHeader.length + 2 : 0;
+    const sectionBudget = Math.max(0, maxChars - reservedForNote - reservedForMetadata);
+
+    if (includeMetadata) {
+      selectedParts.push(metadataHeader);
+    }
 
     for (const section of prioritizedSections) {
       const text = section.text!.trim();
@@ -101,8 +111,11 @@ export class LearningContextBuilder {
         usedChars += separatorLen + text.length;
       } else {
         const remaining = sectionBudget - usedChars - separatorLen;
+        const truncationSuffix = '... [truncated]';
         if (remaining > 80) {
-          selectedParts.push(`${text.slice(0, remaining - 3).trimEnd()}...`);
+          selectedParts.push(
+            `${text.slice(0, remaining - truncationSuffix.length).trimEnd()}${truncationSuffix}`
+          );
           usedChars += separatorLen + remaining;
         }
         break;
