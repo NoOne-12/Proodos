@@ -91,7 +91,8 @@ const Dashboard: React.FC = () => {
     );
   }
 
-  const activeRoadmap = roadmaps.find(r => r.status === 'ACTIVE') || roadmaps[0];
+  const activeRoadmapsList = roadmaps.filter(r => r.status === 'ACTIVE');
+  const activeRoadmap = activeRoadmapsList[0] || roadmaps[0];
   const activeGoals = goals.filter(g => g.status === 'ACTIVE');
 
   return (
@@ -214,7 +215,9 @@ const Dashboard: React.FC = () => {
         <Card className="hover:border-[var(--primary)]/50 transition-colors">
           <CardHeader className="pb-2 flex flex-row items-center justify-between">
             <CardTitle className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
-              Active Roadmap
+              {(stats?.activeRoadmapsCount ?? activeRoadmapsList.length) > 1
+                ? 'Active Roadmaps'
+                : 'Active Roadmap'}
             </CardTitle>
             <TrendingUp className="w-4 h-4 text-[var(--primary)]" />
           </CardHeader>
@@ -223,7 +226,11 @@ const Dashboard: React.FC = () => {
               {stats?.overallProgress || 0}%
             </div>
             <p className="text-xs text-[var(--text-muted)] mt-2 truncate">
-              {activeRoadmap ? activeRoadmap.title : 'No active roadmap'}
+              {(stats?.activeRoadmapsCount ?? activeRoadmapsList.length) > 1
+                ? `${stats?.activeRoadmapsCount ?? activeRoadmapsList.length} active roadmaps`
+                : activeRoadmap
+                  ? activeRoadmap.title
+                  : 'No active roadmap'}
             </p>
           </CardContent>
         </Card>
@@ -418,19 +425,50 @@ const Dashboard: React.FC = () => {
         <Card className="lg:col-span-2">
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <div>
-              <CardTitle className="text-base font-bold">Roadmap Overview</CardTitle>
+              <CardTitle className="text-base font-bold">
+                {(stats?.activeRoadmaps?.length ?? 0) > 1 ? 'Active Roadmaps Overview' : 'Roadmap Overview'}
+              </CardTitle>
               <p className="text-xs text-[var(--text-muted)]">
-                {activeRoadmap ? activeRoadmap.title : 'No roadmap selected'}
+                {(stats?.activeRoadmaps?.length ?? 0) > 1
+                  ? `${stats?.activeRoadmaps?.length} active learning paths`
+                  : activeRoadmap
+                    ? activeRoadmap.title
+                    : 'No roadmap selected'}
               </p>
             </div>
-            {activeRoadmap && (
+            {(stats?.activeRoadmaps?.length ?? 0) <= 1 && activeRoadmap && (
               <Button size="sm" onClick={() => navigate(`/roadmaps/${activeRoadmap.id}`)} className="text-xs">
                 Open Roadmap <ArrowRight className="w-3.5 h-3.5 ml-1" />
               </Button>
             )}
           </CardHeader>
           <CardContent className="pt-2">
-            {activeRoadmap && activeRoadmap.categories?.length > 0 ? (
+            {(stats?.activeRoadmaps?.length ?? 0) > 1 ? (
+              <div className="space-y-3">
+                {stats!.activeRoadmaps!.map((rm) => (
+                  <div
+                    key={rm.id}
+                    onClick={() => navigate(`/roadmaps/${rm.id}`)}
+                    className="p-3.5 rounded-xl border border-[var(--border-color)] bg-black/5 dark:bg-white/5 hover:border-[var(--primary)]/50 cursor-pointer transition-all"
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <span className="text-xs font-bold text-[var(--text-main)] truncate">{rm.title}</span>
+                      <span className="text-xs font-bold text-[var(--primary)]">{rm.progress}%</span>
+                    </div>
+                    <div className="w-full bg-black/10 dark:bg-white/10 h-1.5 rounded-full overflow-hidden">
+                      <div
+                        className="bg-[var(--primary)] h-full rounded-full transition-all"
+                        style={{ width: `${rm.progress}%` }}
+                      />
+                    </div>
+                    <div className="flex justify-between text-[10px] text-[var(--text-muted)] mt-1.5">
+                      <span>{rm.completedSkills} / {rm.totalSkills} skills completed</span>
+                      <span>Target: {rm.dailyTargetMinutes}m/day</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : activeRoadmap && activeRoadmap.categories?.length > 0 ? (
               <div className="space-y-4">
                 {activeRoadmap.categories.slice(0, 3).map((category) => (
                   <div key={category.id} className="p-3.5 rounded-xl border border-[var(--border-color)] bg-black/5 dark:bg-white/5">
@@ -493,10 +531,10 @@ const Dashboard: React.FC = () => {
                     </div>
                     <div className="min-w-0 flex-1">
                       <p className="text-xs font-bold text-[var(--text-main)] truncate">
-                        {session.skill?.title || 'Focused Study'}
+                        {session.skill?.title || (session.roadmap?.title ? `${session.roadmap.title} Focus` : 'General Study')}
                       </p>
                       <p className="text-[10px] text-[var(--text-muted)] truncate">
-                        {new Date(session.startedAt).toLocaleDateString()} • {session.skill?.category?.name || 'General'}
+                        {new Date(session.startedAt).toLocaleDateString()} • {session.skill?.category?.name || session.roadmap?.title || 'General'}
                       </p>
                     </div>
                   </div>
