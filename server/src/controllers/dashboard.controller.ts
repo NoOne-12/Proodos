@@ -1,236 +1,229 @@
 import { Request, Response, NextFunction } from 'express';
 import prisma from '../lib/prisma';
-import { startOfDay } from 'date-fns/startOfDay';
-import { endOfDay } from 'date-fns/endOfDay';
-import { subDays } from 'date-fns/subDays';
-import { startOfWeek } from 'date-fns/startOfWeek';
-import { endOfWeek } from 'date-fns/endOfWeek';
-import { format } from 'date-fns/format';
+import {
+  formatDateKeyInTz,
+  getDateKeyMetadata,
+  getWeekStartDateKey,
+  resolveTimezone,
+  shiftDateKey,
+} from '../utils/timezone';
 
 export const getDashboardStats = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const userId = (req as any).user.id;
-    const today = new Date();
-    const startOfToday = startOfDay(today);
-    const endOfToday = endOfDay(today);
-    const startOfThisWeek = startOfWeek(today, { weekStartsOn: 1 });
-    const endOfThisWeek = endOfWeek(today, { weekStartsOn: 1 });
+    const timeZone = resolveTimezone(req);
+    const now = new Date();
+    const todayKey = formatDateKeyInTz(now, timeZone);
+    const yesterdayKey = shiftDateKey(todayKey, -1);
+    const weekStartKey = getWeekStartDateKey(todayKey, 1);
 
-    // 1. Get today's sessions & total time
-    const todaysSessions = await prisma.learningSession.findMany({
-      where: {
-        userId,
-        startedAt: {
-          gte: startOfToday,
-          lte: endOfToday,
-        },
-      },
-    });
-    const todaysLearningTime = todaysSessions.reduce((acc, curr) => acc + curr.durationMinutes, 0);
-
-    // 2. Get active roadmap with categories and skills
-    const activeRoadmap = await prisma.roadmap.findFirst({
-      where: { userId, status: 'ACTIVE' },
-      include: {
-        categories: {
-          orderBy: { order: 'asc' },
-          include: {
-            skills: {
-              orderBy: { order: 'asc' },
+    // 1. Fetch user sessions (ordered newest first) & active roadmaps
+    const [allSessions, recentSessions, activeRoadmapsRaw] = await Promise.all([
+      prisma.learningSession.findMany({
+        where: { userId },
+        orderBy: { startedAt: 'desc' },
+        select: { startedAt: true, durationMinutes: true },
+      }),
+      prisma.learningSession.findMany({
+        where: { userId },
+        orderBy: { startedAt: 'desc' },
+        take: 5,
+        include: {
+          roadmap: {
+            select: { id: true, title: true, status: true },
+          },
+          skill: {
+            include: {
+              category: {
+                include: { roadmap: true },
+              },
             },
           },
         },
-      },
+      }),
+      prisma.roadmap.findMany({
+        where: { userId, status: 'ACTIVE' },
+        include: {
+          categories: {
+            orderBy: { order: 'asc' },
+            include: {
+              skills: {
+                orderBy: [{ order: 'asc' }, { id: 'asc' }],
+              },
+            },
+          },
+        },
+      }),
+    ]);
+
+    // Deterministic roadmap ordering: targetDate ASC NULLS LAST, updatedAt DESC, id ASC
+    const activeRoadmapsSorted = [...activeRoadmapsRaw].sort((a, b) => {
+      if (a.targetDate && b.targetDate) {
+        const diff = new Date(a.targetDate).getTime() - new Date(b.targetDate).getTime();
+        if (diff !== 0) return diff;
+      } else if (a.targetDate && !b.targetDate) {
+        return -1;
+      } else if (!a.targetDate && b.targetDate) {
+        return 1;
+      }
+      const updatedDiff = new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+      if (updatedDiff !== 0) return updatedDiff;
+      return a.id.localeCompare(b.id);
     });
 
-    let overallProgress = 0;
+    // 2. Aggregate multi-roadmap progress, daily targets & deterministic recommendation
+    let totalSkills = 0;
     let completedSkillsCount = 0;
     let inProgressSkillsCount = 0;
     let remainingSkillsCount = 0;
-    let recommendedSkill: any = null;
+    let globalFirstInProgress: any = null;
+    let globalFirstNotStarted: any = null;
 
-    if (activeRoadmap) {
-      let totalSkills = 0;
-      let firstInProgressSkill: any = null;
-      let firstNotStartedSkill: any = null;
+    const activeRoadmaps = activeRoadmapsSorted.map((roadmap) => {
+      let rTotal = 0;
+      let rCompleted = 0;
+      let rInProgress = 0;
+      let rFirstInProgress: any = null;
+      let rFirstNotStarted: any = null;
 
-      activeRoadmap.categories.forEach((category) => {
+      roadmap.categories.forEach((category) => {
         category.skills.forEach((skill) => {
+          rTotal++;
           totalSkills++;
           if (skill.status === 'COMPLETED') {
+            rCompleted++;
             completedSkillsCount++;
           } else if (skill.status === 'IN_PROGRESS') {
+            rInProgress++;
             inProgressSkillsCount++;
-            if (!firstInProgressSkill) {
-              firstInProgressSkill = {
-                ...skill,
-                categoryName: category.name,
-                roadmapTitle: activeRoadmap.title,
-                roadmapId: activeRoadmap.id,
-              };
-            }
+            const enriched = {
+              ...skill,
+              categoryName: category.name,
+              roadmapTitle: roadmap.title,
+              roadmapId: roadmap.id,
+            };
+            if (!rFirstInProgress) rFirstInProgress = enriched;
+            if (!globalFirstInProgress) globalFirstInProgress = enriched;
           } else {
             remainingSkillsCount++;
-            if (!firstNotStartedSkill) {
-              firstNotStartedSkill = {
-                ...skill,
-                categoryName: category.name,
-                roadmapTitle: activeRoadmap.title,
-                roadmapId: activeRoadmap.id,
-              };
-            }
+            const enriched = {
+              ...skill,
+              categoryName: category.name,
+              roadmapTitle: roadmap.title,
+              roadmapId: roadmap.id,
+            };
+            if (!rFirstNotStarted) rFirstNotStarted = enriched;
+            if (!globalFirstNotStarted) globalFirstNotStarted = enriched;
           }
         });
       });
 
-      if (totalSkills > 0) {
-        overallProgress = Math.round((completedSkillsCount / totalSkills) * 100);
-      }
-
-      // Feature 10: "What should I learn today?" deterministic recommendation
-      recommendedSkill = firstInProgressSkill || firstNotStartedSkill || null;
-    }
-
-    // 3. Weekly consistency (last 7 days)
-    const sevenDaysAgo = subDays(startOfToday, 6);
-    const recentSessions = await prisma.learningSession.findMany({
-      where: {
-        userId,
-        startedAt: { gte: sevenDaysAgo },
-      },
-      include: {
-        skill: {
-          include: {
-            category: true,
-          },
-        },
-      },
-      orderBy: { startedAt: 'desc' },
-    });
-
-    const weeklyChart = Array.from({ length: 7 }).map((_, i) => {
-      const date = subDays(startOfToday, 6 - i);
-      const dateString = format(date, 'yyyy-MM-dd');
-
-      const daySessions = recentSessions.filter(
-        (s) => format(new Date(s.startedAt), 'yyyy-MM-dd') === dateString
-      );
-
       return {
-        date: dateString,
-        dayName: format(date, 'EEE'),
-        minutes: daySessions.reduce((acc, curr) => acc + curr.durationMinutes, 0),
+        id: roadmap.id,
+        title: roadmap.title,
+        status: roadmap.status,
+        dailyTargetMinutes: roadmap.dailyTargetMinutes,
+        targetDate: roadmap.targetDate,
+        totalSkills: rTotal,
+        completedSkills: rCompleted,
+        inProgressSkills: rInProgress,
+        progress: rTotal > 0 ? Math.round((rCompleted / rTotal) * 100) : 0,
+        recommendedSkill: rFirstInProgress || rFirstNotStarted || null,
       };
     });
 
-    // 4. Activity Calendar heatmap (last 12 weeks / 84 days)
-    const eightyFourDaysAgo = subDays(startOfToday, 83);
-    const calendarSessions = await prisma.learningSession.findMany({
-      where: {
-        userId,
-        startedAt: { gte: eightyFourDaysAgo },
-      },
-      select: {
-        startedAt: true,
-        durationMinutes: true,
-      },
-    });
+    const overallProgress =
+      totalSkills > 0 ? Math.round((completedSkillsCount / totalSkills) * 100) : 0;
+    const todaysTarget =
+      activeRoadmapsSorted.length > 0
+        ? activeRoadmapsSorted.reduce((sum, r) => sum + r.dailyTargetMinutes, 0)
+        : 30;
+    const recommendedSkill = globalFirstInProgress || globalFirstNotStarted || null;
 
-    const activityCalendarMap: Record<string, { minutes: number; count: number }> = {};
-    calendarSessions.forEach((s) => {
-      const dayStr = format(new Date(s.startedAt), 'yyyy-MM-dd');
-      if (!activityCalendarMap[dayStr]) {
-        activityCalendarMap[dayStr] = { minutes: 0, count: 0 };
+    // 3. Bucket sessions by IANA timezone dateKey
+    const dayMap: Record<string, { minutes: number; count: number }> = {};
+    let todaysLearningTime = 0;
+    let weeklyLearningMinutes = 0;
+
+    for (const s of allSessions) {
+      const dateKey = formatDateKeyInTz(new Date(s.startedAt), timeZone);
+      if (!dayMap[dateKey]) {
+        dayMap[dateKey] = { minutes: 0, count: 0 };
       }
-      activityCalendarMap[dayStr].minutes += s.durationMinutes;
-      activityCalendarMap[dayStr].count += 1;
+      dayMap[dateKey].minutes += s.durationMinutes;
+      dayMap[dateKey].count += 1;
+
+      if (dateKey === todayKey) {
+        todaysLearningTime += s.durationMinutes;
+      }
+      if (dateKey >= weekStartKey && dateKey <= todayKey) {
+        weeklyLearningMinutes += s.durationMinutes;
+      }
+    }
+
+    // 4. Weekly chart (last 7 days in user timezone)
+    const weeklyChart = Array.from({ length: 7 }).map((_, i) => {
+      const dateKey = shiftDateKey(todayKey, -(6 - i));
+      const meta = getDateKeyMetadata(dateKey);
+      return {
+        date: dateKey,
+        dayName: meta.dayName,
+        minutes: dayMap[dateKey]?.minutes ?? 0,
+      };
     });
 
+    // 5. Activity Calendar heatmap (last 84 days in user timezone)
     const activityCalendar = Array.from({ length: 84 }).map((_, i) => {
-      const date = subDays(startOfToday, 83 - i);
-      const dateStr = format(date, 'yyyy-MM-dd');
-      const data = activityCalendarMap[dateStr] || { minutes: 0, count: 0 };
+      const dateKey = shiftDateKey(todayKey, -(83 - i));
+      const meta = getDateKeyMetadata(dateKey);
+      const data = dayMap[dateKey] || { minutes: 0, count: 0 };
       return {
-        date: dateStr,
-        dayName: format(date, 'EEE'),
-        monthName: format(date, 'MMM'),
+        date: dateKey,
+        dayName: meta.dayName,
+        monthName: meta.monthName,
         minutes: data.minutes,
         count: data.count,
         level: data.minutes === 0 ? 0 : data.minutes < 30 ? 1 : data.minutes < 60 ? 2 : 3,
       };
     });
 
-    // 5. Accurate Streak Calculation (Iterate consecutive active calendar days)
+    // 6. Accurate Streak Calculation in user timezone
     let currentStreak = 0;
     let longestStreak = 0;
+    const uniqueDaysDesc = Object.keys(dayMap).sort((a, b) => b.localeCompare(a));
 
-    const allSessions = await prisma.learningSession.findMany({
-      where: { userId },
-      orderBy: { startedAt: 'desc' },
-      select: { startedAt: true },
-    });
-
-    if (allSessions.length > 0) {
-      const uniqueDays = Array.from(
-        new Set(allSessions.map((s) => format(new Date(s.startedAt), 'yyyy-MM-dd')))
-      ).sort((a, b) => new Date(b).getTime() - new Date(a).getTime()); // descending
-
-      const todayStr = format(today, 'yyyy-MM-dd');
-      const yesterdayStr = format(subDays(today, 1), 'yyyy-MM-dd');
-
-      // Check if streak is currently active (learned today or yesterday)
-      if (uniqueDays[0] === todayStr || uniqueDays[0] === yesterdayStr) {
-        let expectedDate = new Date(uniqueDays[0]);
+    if (uniqueDaysDesc.length > 0) {
+      if (uniqueDaysDesc[0] === todayKey || uniqueDaysDesc[0] === yesterdayKey) {
         currentStreak = 1;
-
-        for (let i = 1; i < uniqueDays.length; i++) {
-          const prevDateExpected = format(subDays(expectedDate, 1), 'yyyy-MM-dd');
-          if (uniqueDays[i] === prevDateExpected) {
+        let expectedPrev = shiftDateKey(uniqueDaysDesc[0], -1);
+        for (let i = 1; i < uniqueDaysDesc.length; i++) {
+          if (uniqueDaysDesc[i] === expectedPrev) {
             currentStreak++;
-            expectedDate = new Date(uniqueDays[i]);
+            expectedPrev = shiftDateKey(uniqueDaysDesc[i], -1);
           } else {
             break;
           }
         }
       }
 
-      // Calculate longest historical streak
       let maxStreak = 1;
-      let curRunning = 1;
-      for (let i = 0; i < uniqueDays.length - 1; i++) {
-        const dCurrent = new Date(uniqueDays[i]);
-        const dNext = new Date(uniqueDays[i + 1]);
-        const diffDays = Math.round(
-          Math.abs(dCurrent.getTime() - dNext.getTime()) / (1000 * 60 * 60 * 24)
-        );
-
-        if (diffDays === 1) {
-          curRunning++;
-          maxStreak = Math.max(maxStreak, curRunning);
+      let running = 1;
+      for (let i = 0; i < uniqueDaysDesc.length - 1; i++) {
+        if (uniqueDaysDesc[i + 1] === shiftDateKey(uniqueDaysDesc[i], -1)) {
+          running++;
+          maxStreak = Math.max(maxStreak, running);
         } else {
-          curRunning = 1;
+          running = 1;
         }
       }
       longestStreak = Math.max(maxStreak, currentStreak);
     }
 
-    // 6. Weekly learning stats & progress
-    const thisWeekSessions = await prisma.learningSession.findMany({
-      where: {
-        userId,
-        startedAt: {
-          gte: startOfThisWeek,
-          lte: endOfThisWeek,
-        },
-      },
-    });
-    const weeklyLearningMinutes = thisWeekSessions.reduce((acc, curr) => acc + curr.durationMinutes, 0);
-
     res.json({
       success: true,
       data: {
         todaysLearningTime,
-        todaysTarget: activeRoadmap?.dailyTargetMinutes || 30,
+        todaysTarget,
         weeklyLearningMinutes,
         currentStreak,
         longestStreak,
@@ -239,9 +232,11 @@ export const getDashboardStats = async (req: Request, res: Response, next: NextF
         inProgressSkillsCount,
         remainingSkillsCount,
         recommendedSkill,
+        activeRoadmapsCount: activeRoadmaps.length,
+        activeRoadmaps,
         weeklyChart,
         activityCalendar,
-        recentActivity: recentSessions.slice(0, 5),
+        recentActivity: recentSessions,
       },
     });
   } catch (error) {

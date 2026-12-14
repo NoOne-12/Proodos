@@ -430,7 +430,7 @@ export class ProgressSummaryContextSource implements ContextSourceProvider {
       const thirtyDaysAgo = subDays(startOfToday, 29);
 
       const sessionScope = req.roadmapId
-        ? { userId: req.userId, skill: { category: { roadmapId: req.roadmapId } } }
+        ? { userId: req.userId, roadmapId: req.roadmapId }
         : { userId: req.userId };
 
       const [todayAgg, weekAgg, monthAgg, recentDates, skillGroups] = await Promise.all([
@@ -633,9 +633,7 @@ export class LearningSessionsContextSource implements ContextSourceProvider {
         where: {
           userId: req.userId,
           startedAt: { gte: thirtyDaysAgo },
-          ...(req.roadmapId
-            ? { skill: { category: { roadmapId: req.roadmapId } } }
-            : {}),
+          ...(req.roadmapId ? { roadmapId: req.roadmapId } : {}),
         },
         orderBy: { startedAt: 'desc' },
         take: limit + 1,
@@ -643,6 +641,13 @@ export class LearningSessionsContextSource implements ContextSourceProvider {
           startedAt: true,
           durationMinutes: true,
           ...(includeNotes ? { notes: true } : {}),
+          ...(!req.roadmapId
+            ? {
+                roadmap: {
+                  select: { title: true },
+                },
+              }
+            : {}),
           skill: {
             select: {
               title: true,
@@ -678,15 +683,21 @@ export class LearningSessionsContextSource implements ContextSourceProvider {
       const lines = [`[Recent Learning Sessions${req.roadmapId ? ' (Selected Roadmap)' : ''}]`];
       for (const s of sessions) {
         const dateStr = format(new Date(s.startedAt), 'yyyy-MM-dd');
-        const skillLabel = s.skill?.title
-          ? `${s.skill.title}${s.skill.category?.name ? ` (${s.skill.category.name})` : ''}`
-          : 'Study session';
-        const roadmapTitle =
+        const roadmapObj = !req.roadmapId && 'roadmap' in s ? (s.roadmap as { title?: string } | null) : null;
+        const skillRoadmapTitle =
           !req.roadmapId &&
           s.skill?.category &&
           'roadmap' in s.skill.category &&
-          s.skill.category.roadmap?.title
-            ? ` [Roadmap: ${s.skill.category.roadmap.title}]`
+          (s.skill.category as { roadmap?: { title?: string } }).roadmap?.title;
+        const resolvedRoadmapName = roadmapObj?.title || skillRoadmapTitle || null;
+        const skillLabel = s.skill?.title
+          ? `${s.skill.title}${s.skill.category?.name ? ` (${s.skill.category.name})` : ''}`
+          : resolvedRoadmapName || req.roadmapId
+            ? 'Roadmap study session'
+            : 'General study session';
+        const roadmapTitle =
+          !req.roadmapId && resolvedRoadmapName
+            ? ` [Roadmap: ${resolvedRoadmapName}]`
             : '';
         let noteSuffix = '';
         if (includeNotes && 'notes' in s && typeof s.notes === 'string' && s.notes.trim()) {
