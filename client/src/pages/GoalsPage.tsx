@@ -87,15 +87,17 @@ const GoalsPage: React.FC = () => {
 
     try {
       setSaving(true);
-      const payload = {
+      const payload: Record<string, unknown> = {
         title,
         description: description || undefined,
         type,
         targetValue: Number(targetValue),
-        currentValue: Number(currentValue),
         deadline: deadline ? new Date(deadline).toISOString() : undefined,
         roadmapId: roadmapId ? roadmapId : undefined
       };
+      if (type !== 'DURATION') {
+        payload.currentValue = Number(currentValue);
+      }
 
       if (editingGoal) {
         await api.put(`/goals/${editingGoal.id}`, payload);
@@ -123,9 +125,9 @@ const GoalsPage: React.FC = () => {
   };
 
   const handleIncrementProgress = async (goal: Goal, delta: number) => {
+    if (goal.type === 'DURATION') return;
     try {
-      const newCurrent = Math.max(0, goal.currentValue + delta);
-      await api.put(`/goals/${goal.id}`, { currentValue: newCurrent });
+      await api.put(`/goals/${goal.id}`, { incrementBy: delta });
       fetchGoalsAndRoadmaps();
     } catch (err: any) {
       alert(err.response?.data?.message || 'Failed to update progress');
@@ -266,14 +268,14 @@ const GoalsPage: React.FC = () => {
                       <span className="text-[11px] text-[var(--text-muted)]">Ongoing Goal</span>
                     )}
 
-                    {!isCompleted && (
+                    {!isCompleted && goal.type !== 'DURATION' && (
                       <div className="flex items-center gap-1">
                         <button
-                          onClick={() => handleIncrementProgress(goal, goal.type === 'DURATION' ? 15 : 1)}
+                          onClick={() => handleIncrementProgress(goal, 1)}
                           className="px-2 py-1 bg-black/5 dark:bg-white/10 hover:bg-black/10 rounded-md text-[10px] font-bold text-[var(--text-main)]"
                           title="Add progress manually"
                         >
-                          +{goal.type === 'DURATION' ? '15m' : '1'}
+                          +1
                         </button>
                       </div>
                     )}
@@ -321,7 +323,8 @@ const GoalsPage: React.FC = () => {
               <select
                 value={type}
                 onChange={(e) => setType(e.target.value as GoalType)}
-                className="w-full h-11 px-3 rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] text-sm focus:outline-none focus:ring-2 focus:ring-[var(--primary)]"
+                disabled={Boolean(editingGoal)}
+                className="w-full h-11 px-3 rounded-md border border-[var(--border-color)] bg-[var(--bg-surface)] text-sm focus:outline-none focus:ring-2 focus:ring-[var(--primary)] disabled:opacity-60 disabled:cursor-not-allowed"
               >
                 <option value="DURATION">Study Duration (Minutes)</option>
                 <option value="COUNT">Skill Completion Count</option>
