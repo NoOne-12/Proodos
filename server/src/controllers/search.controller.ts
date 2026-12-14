@@ -96,6 +96,9 @@ export const globalSearch = async (req: Request, res: Response, next: NextFuncti
           notes: { contains: query, mode: 'insensitive' },
         },
         include: {
+          roadmap: {
+            select: { id: true, title: true },
+          },
           skill: {
             select: { id: true, title: true },
           },
