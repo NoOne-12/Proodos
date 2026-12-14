@@ -1,31 +1,28 @@
 import { Request, Response, NextFunction } from 'express';
 import prisma from '../lib/prisma';
-import { subDays } from 'date-fns/subDays';
-import { format } from 'date-fns/format';
+import { formatDateKeyInTz, resolveTimezone } from '../utils/timezone';
 
 export const getNotifications = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const userId = (req as any).user.id;
-    const today = new Date();
-    const todayStr = format(today, 'yyyy-MM-dd');
+    const timeZone = resolveTimezone(req);
+    const todayKey = formatDateKeyInTz(new Date(), timeZone);
+    const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
 
-    // Dynamically evaluate smart status reminders
-    const [existingNotifs, todaysSessions, activeGoals, activeRoadmap] = await Promise.all([
+    const [existingNotifs, recentSessions, activeRoadmaps] = await Promise.all([
       prisma.notification.findMany({
         where: { userId },
         orderBy: { createdAt: 'desc' },
-        take: 20,
+        take: 30,
       }),
       prisma.learningSession.findMany({
         where: {
           userId,
-          startedAt: { gte: subDays(new Date(), 1) },
+          startedAt: { gte: twoDaysAgo },
         },
+        select: { startedAt: true, durationMinutes: true },
       }),
-      prisma.goal.findMany({
-        where: { userId, status: 'ACTIVE' },
-      }),
-      prisma.roadmap.findFirst({
+      prisma.roadmap.findMany({
         where: { userId, status: 'ACTIVE' },
         include: {
           categories: { include: { skills: true } },
@@ -33,17 +30,22 @@ export const getNotifications = async (req: Request, res: Response, next: NextFu
       }),
     ]);
 
-    // Check if we should generate a new notification
-    const todayMinutes = todaysSessions
-      .filter((s) => format(new Date(s.startedAt), 'yyyy-MM-dd') === todayStr)
+    // 1. Summed daily target across all ACTIVE roadmaps (fallback 30)
+    const todayMinutes = recentSessions
+      .filter((s) => formatDateKeyInTz(new Date(s.startedAt), timeZone) === todayKey)
       .reduce((acc, curr) => acc + curr.durationMinutes, 0);
 
-    const targetMinutes = activeRoadmap?.dailyTargetMinutes || 30;
+    const targetMinutes =
+      activeRoadmaps.length > 0
+        ? activeRoadmaps.reduce((sum, r) => sum + r.dailyTargetMinutes, 0)
+        : 30;
 
-    // 1. Check daily goal completed
     if (todayMinutes >= targetMinutes && todayMinutes > 0) {
       const alreadyNotified = existingNotifs.some(
-        (n) => n.type === 'ACHIEVEMENT' && format(new Date(n.createdAt), 'yyyy-MM-dd') === todayStr
+        (n) =>
+          n.type === 'ACHIEVEMENT' &&
+          n.linkUrl === '/statistics' &&
+          formatDateKeyInTz(new Date(n.createdAt), timeZone) === todayKey
       );
       if (!alreadyNotified) {
         await prisma.notification.create({
@@ -58,11 +60,11 @@ export const getNotifications = async (req: Request, res: Response, next: NextFu
       }
     }
 
-    // 2. Check roadmap milestone
-    if (activeRoadmap) {
+    // 2. Check completion milestones across all ACTIVE roadmaps
+    for (const roadmap of activeRoadmaps) {
       let totalSkills = 0;
       let completedSkills = 0;
-      activeRoadmap.categories.forEach((c) => {
+      roadmap.categories.forEach((c) => {
         c.skills.forEach((s) => {
           totalSkills++;
           if (s.status === 'COMPLETED') completedSkills++;
@@ -70,24 +72,24 @@ export const getNotifications = async (req: Request, res: Response, next: NextFu
       });
 
       if (totalSkills > 0 && completedSkills === totalSkills) {
+        const roadmapLink = `/roadmaps/${roadmap.id}`;
         const alreadyNotified = existingNotifs.some(
-          (n) => n.type === 'ACHIEVEMENT' && n.title.includes(activeRoadmap.title)
+          (n) => n.type === 'ACHIEVEMENT' && n.linkUrl === roadmapLink
         );
         if (!alreadyNotified) {
           await prisma.notification.create({
             data: {
               userId,
-              title: `🎉 Completed ${activeRoadmap.title}!`,
-              message: `Congratulations! You have mastered all ${totalSkills} skills in your ${activeRoadmap.title} roadmap.`,
+              title: `🎉 Completed ${roadmap.title}!`,
+              message: `Congratulations! You have mastered all ${totalSkills} skills in your ${roadmap.title} roadmap.`,
               type: 'ACHIEVEMENT',
-              linkUrl: `/roadmaps/${activeRoadmap.id}`,
+              linkUrl: roadmapLink,
             },
           });
         }
       }
     }
 
-    // Fetch fresh list after smart evaluation
     const notifs = await prisma.notification.findMany({
       where: { userId },
       orderBy: { createdAt: 'desc' },

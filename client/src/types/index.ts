@@ -10,6 +10,7 @@ export type SkillStatus = 'NOT_STARTED' | 'IN_PROGRESS' | 'COMPLETED';
 export type RoadmapStatus = 'ACTIVE' | 'ARCHIVED' | 'COMPLETED';
 export type GoalType = 'DEADLINE' | 'DURATION' | 'COUNT';
 export type GoalStatus = 'ACTIVE' | 'COMPLETED' | 'FAILED';
+export type GoalCompletionSource = 'AUTO' | 'MANUAL' | 'LEGACY';
 
 export interface Skill {
   id: string;
@@ -51,12 +52,19 @@ export interface Roadmap {
 export interface LearningSession {
   id: string;
   userId: string;
-  skillId: string;
-  skill?: Skill & {
+  roadmapId?: string | null;
+  roadmap?: {
+    id: string;
+    title: string;
+    status?: RoadmapStatus;
+  } | null;
+  skillId?: string | null;
+  skill?: (Skill & {
     category?: Category & {
       roadmap?: Roadmap;
     };
-  };
+  }) | null;
+  clientSessionId?: string | null;
   startedAt: string;
   endedAt?: string | null;
   durationMinutes: number;
@@ -77,6 +85,8 @@ export interface Goal {
   type: GoalType;
   targetValue: number;
   currentValue: number;
+  baselineValue?: number;
+  completionSource?: GoalCompletionSource | null;
   deadline?: string | null;
   status: GoalStatus;
   createdAt: string;
@@ -102,6 +112,23 @@ export interface ActivityDay {
   level: number; // 0, 1, 2, 3
 }
 
+export interface ActiveRoadmapSummary {
+  id: string;
+  title: string;
+  status: RoadmapStatus;
+  dailyTargetMinutes: number;
+  targetDate?: string | null;
+  totalSkills: number;
+  completedSkills: number;
+  inProgressSkills: number;
+  progress: number;
+  recommendedSkill?: (Skill & {
+    categoryName: string;
+    roadmapTitle: string;
+    roadmapId: string;
+  }) | null;
+}
+
 export interface DashboardStats {
   todaysLearningTime: number;
   todaysTarget: number;
@@ -112,6 +139,8 @@ export interface DashboardStats {
   completedSkillsCount: number;
   inProgressSkillsCount: number;
   remainingSkillsCount: number;
+  activeRoadmapsCount?: number;
+  activeRoadmaps?: ActiveRoadmapSummary[];
   recommendedSkill?: (Skill & {
     categoryName: string;
     roadmapTitle: string;
