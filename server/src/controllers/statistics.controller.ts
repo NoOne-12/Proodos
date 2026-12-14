@@ -1,77 +1,106 @@
 import { Request, Response, NextFunction } from 'express';
 import prisma from '../lib/prisma';
-import { startOfDay } from 'date-fns/startOfDay';
-import { endOfDay } from 'date-fns/endOfDay';
-import { subDays } from 'date-fns/subDays';
-import { startOfWeek } from 'date-fns/startOfWeek';
-import { startOfMonth } from 'date-fns/startOfMonth';
-import { format } from 'date-fns/format';
+import {
+  formatDateKeyInTz,
+  getDateKeyMetadata,
+  getDayOfWeekInTz,
+  getMonthStartDateKey,
+  getWeekStartDateKey,
+  resolveTimezone,
+  shiftDateKey,
+} from '../utils/timezone';
 
 export const getStatistics = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const userId = (req as any).user.id;
-    const today = new Date();
-    const startOfToday = startOfDay(today);
-    const startOfThisWeek = startOfWeek(today, { weekStartsOn: 1 });
-    const startOfThisMonth = startOfMonth(today);
+    const timeZone = resolveTimezone(req);
+    const todayKey = formatDateKeyInTz(new Date(), timeZone);
+    const yesterdayKey = shiftDateKey(todayKey, -1);
+    const weekStartKey = getWeekStartDateKey(todayKey, 1);
+    const monthStartKey = getMonthStartDateKey(todayKey);
 
-    // All sessions
+    // All sessions (including general, roadmap-level, and completed/archived roadmaps)
     const allSessions = await prisma.learningSession.findMany({
       where: { userId },
       include: {
+        roadmap: {
+          select: { id: true, title: true, status: true },
+        },
         skill: {
           include: {
             category: {
-              include: { roadmap: true }
-            }
-          }
-        }
+              include: { roadmap: true },
+            },
+          },
+        },
       },
-      orderBy: { startedAt: 'desc' }
+      orderBy: { startedAt: 'desc' },
     });
 
-    const totalMinutes = allSessions.reduce((acc, curr) => acc + curr.durationMinutes, 0);
-    const todayMinutes = allSessions
-      .filter(s => new Date(s.startedAt) >= startOfToday)
-      .reduce((acc, curr) => acc + curr.durationMinutes, 0);
-    const weekMinutes = allSessions
-      .filter(s => new Date(s.startedAt) >= startOfThisWeek)
-      .reduce((acc, curr) => acc + curr.durationMinutes, 0);
-    const monthMinutes = allSessions
-      .filter(s => new Date(s.startedAt) >= startOfThisMonth)
-      .reduce((acc, curr) => acc + curr.durationMinutes, 0);
+    let totalMinutes = 0;
+    let todayMinutes = 0;
+    let weekMinutes = 0;
+    let monthMinutes = 0;
 
-    // Skills stats
+    const dayMinutesMap: Record<string, number> = {};
+    const categoryDistributionMap: Record<string, number> = {};
+    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const productivityByDay = dayNames.map((dayName) => ({ day: dayName, minutes: 0 }));
+
+    for (const s of allSessions) {
+      totalMinutes += s.durationMinutes;
+      const started = new Date(s.startedAt);
+      const dateKey = formatDateKeyInTz(started, timeZone);
+
+      dayMinutesMap[dateKey] = (dayMinutesMap[dateKey] ?? 0) + s.durationMinutes;
+
+      if (dateKey === todayKey) todayMinutes += s.durationMinutes;
+      if (dateKey >= weekStartKey && dateKey <= todayKey) weekMinutes += s.durationMinutes;
+      if (dateKey >= monthStartKey && dateKey <= todayKey) monthMinutes += s.durationMinutes;
+
+      const dayIndex = getDayOfWeekInTz(started, timeZone);
+      productivityByDay[dayIndex].minutes += s.durationMinutes;
+
+      const catName = s.skill?.category?.name
+        ? s.skill.category.name
+        : s.roadmap?.title
+          ? `${s.roadmap.title} (Roadmap Focus)`
+          : 'General Study';
+      categoryDistributionMap[catName] =
+        (categoryDistributionMap[catName] || 0) + s.durationMinutes;
+    }
+
+    // Skills stats (all roadmaps)
     const allSkills = await prisma.skill.findMany({
       where: {
         category: {
-          roadmap: {
-            userId
-          }
-        }
-      }
+          roadmap: { userId },
+        },
+      },
+      select: { status: true },
     });
 
     const totalSkills = allSkills.length;
-    const completedSkills = allSkills.filter(s => s.status === 'COMPLETED').length;
-    const inProgressSkills = allSkills.filter(s => s.status === 'IN_PROGRESS').length;
-    const notStartedSkills = allSkills.filter(s => s.status === 'NOT_STARTED').length;
+    const completedSkills = allSkills.filter((s) => s.status === 'COMPLETED').length;
+    const inProgressSkills = allSkills.filter((s) => s.status === 'IN_PROGRESS').length;
+    const notStartedSkills = allSkills.filter((s) => s.status === 'NOT_STARTED').length;
 
-    // Roadmaps stats
+    // Roadmaps stats (ACTIVE, COMPLETED, ARCHIVED remain visible)
     const roadmaps = await prisma.roadmap.findMany({
       where: { userId },
       include: {
         categories: {
-          include: { skills: true }
-        }
-      }
+          include: { skills: true },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
     });
 
-    const roadmapSummaries = roadmaps.map(r => {
+    const roadmapSummaries = roadmaps.map((r) => {
       let rTotal = 0;
       let rDone = 0;
-      r.categories.forEach(c => {
-        c.skills.forEach(s => {
+      r.categories.forEach((c) => {
+        c.skills.forEach((s) => {
           rTotal++;
           if (s.status === 'COMPLETED') rDone++;
         });
@@ -82,76 +111,56 @@ export const getStatistics = async (req: Request, res: Response, next: NextFunct
         status: r.status,
         totalSkills: rTotal,
         completedSkills: rDone,
-        progress: rTotal > 0 ? Math.round((rDone / rTotal) * 100) : 0
+        progress: rTotal > 0 ? Math.round((rDone / rTotal) * 100) : 0,
       };
     });
 
-    // Category distribution (minutes learned per category)
-    const categoryDistributionMap: Record<string, number> = {};
-    allSessions.forEach(s => {
-      const catName = s.skill?.category?.name || 'General';
-      categoryDistributionMap[catName] = (categoryDistributionMap[catName] || 0) + s.durationMinutes;
-    });
-
-    const categoryDistribution = Object.keys(categoryDistributionMap).map(name => ({
+    const categoryDistribution = Object.keys(categoryDistributionMap).map((name) => ({
       name,
       minutes: categoryDistributionMap[name],
-      hours: +(categoryDistributionMap[name] / 60).toFixed(1)
+      hours: +(categoryDistributionMap[name] / 60).toFixed(1),
     }));
 
-    // Last 30 days activity
     const last30Days = Array.from({ length: 30 }).map((_, i) => {
-      const date = subDays(startOfToday, 29 - i);
-      const dateStr = format(date, 'yyyy-MM-dd');
-      const daySessions = allSessions.filter(s => format(new Date(s.startedAt), 'yyyy-MM-dd') === dateStr);
+      const dateKey = shiftDateKey(todayKey, -(29 - i));
+      const meta = getDateKeyMetadata(dateKey);
       return {
-        date: dateStr,
-        label: format(date, 'MMM dd'),
-        minutes: daySessions.reduce((acc, curr) => acc + curr.durationMinutes, 0)
+        date: dateKey,
+        label: meta.label,
+        minutes: dayMinutesMap[dateKey] ?? 0,
       };
     });
 
-    // Day of week productivity (Mon-Sun)
-    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    const productivityByDay = dayNames.map(dayName => ({ day: dayName, minutes: 0 }));
-    allSessions.forEach(s => {
-      const dayIndex = new Date(s.startedAt).getDay();
-      productivityByDay[dayIndex].minutes += s.durationMinutes;
-    });
-
-    // Streak calculation
+    // Streak calculation in user timezone
     let currentStreak = 0;
     let longestStreak = 0;
-    if (allSessions.length > 0) {
-      const uniqueDays = Array.from(new Set(allSessions.map(s => format(new Date(s.startedAt), 'yyyy-MM-dd'))));
-      let tempStreak = 1;
-      longestStreak = 1;
-      for (let i = 0; i < uniqueDays.length - 1; i++) {
-        const d1 = new Date(uniqueDays[i]);
-        const d2 = new Date(uniqueDays[i + 1]);
-        const diffDays = Math.ceil(Math.abs(d1.getTime() - d2.getTime()) / (1000 * 60 * 60 * 24));
-        if (diffDays === 1) {
-          tempStreak++;
-          longestStreak = Math.max(longestStreak, tempStreak);
-        } else {
-          if (i === 0) {
-            const isToday = uniqueDays[0] === format(today, 'yyyy-MM-dd');
-            const isYesterday = uniqueDays[0] === format(subDays(today, 1), 'yyyy-MM-dd');
-            if (isToday || isYesterday) currentStreak = tempStreak;
+    const uniqueDaysDesc = Object.keys(dayMinutesMap).sort((a, b) => b.localeCompare(a));
+
+    if (uniqueDaysDesc.length > 0) {
+      if (uniqueDaysDesc[0] === todayKey || uniqueDaysDesc[0] === yesterdayKey) {
+        currentStreak = 1;
+        let expectedPrev = shiftDateKey(uniqueDaysDesc[0], -1);
+        for (let i = 1; i < uniqueDaysDesc.length; i++) {
+          if (uniqueDaysDesc[i] === expectedPrev) {
+            currentStreak++;
+            expectedPrev = shiftDateKey(uniqueDaysDesc[i], -1);
+          } else {
+            break;
           }
-          tempStreak = 1;
         }
       }
-      if (uniqueDays.length === 1) {
-        longestStreak = 1;
-        const isToday = uniqueDays[0] === format(today, 'yyyy-MM-dd');
-        const isYesterday = uniqueDays[0] === format(subDays(today, 1), 'yyyy-MM-dd');
-        if (isToday || isYesterday) currentStreak = 1;
-      } else if (tempStreak > 1 && currentStreak === 0) {
-        const isToday = uniqueDays[0] === format(today, 'yyyy-MM-dd');
-        const isYesterday = uniqueDays[0] === format(subDays(today, 1), 'yyyy-MM-dd');
-        if (isToday || isYesterday) currentStreak = tempStreak;
+
+      let maxStreak = 1;
+      let running = 1;
+      for (let i = 0; i < uniqueDaysDesc.length - 1; i++) {
+        if (uniqueDaysDesc[i + 1] === shiftDateKey(uniqueDaysDesc[i], -1)) {
+          running++;
+          maxStreak = Math.max(maxStreak, running);
+        } else {
+          running = 1;
+        }
       }
+      longestStreak = Math.max(maxStreak, currentStreak);
     }
 
     res.json({
@@ -171,8 +180,8 @@ export const getStatistics = async (req: Request, res: Response, next: NextFunct
         roadmapSummaries,
         categoryDistribution,
         last30Days,
-        productivityByDay
-      }
+        productivityByDay,
+      },
     });
   } catch (error) {
     next(error);

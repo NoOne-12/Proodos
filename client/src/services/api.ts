@@ -11,8 +11,18 @@ const api = axios.create({
 // Request interceptor to attach Bearer token if saved in localStorage
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('token');
-  if (token && config.headers) {
-    config.headers.Authorization = `Bearer ${token}`;
+  if (config.headers) {
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`;
+    }
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (tz) {
+        config.headers['X-Timezone'] = tz;
+      }
+    } catch {
+      // Fallback handled by server (UTC)
+    }
   }
   return config;
 });
