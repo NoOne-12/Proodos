@@ -2,7 +2,8 @@ import { Request, Response, NextFunction } from 'express';
 import prisma from '../lib/prisma';
 import { z } from 'zod';
 import { AppError } from '../utils/errors';
-import { SkillStatus } from '@prisma/client';
+import { Prisma, SkillStatus } from '@prisma/client';
+import { reconcileCountGoalsForSkillTransition } from '../services/goal.service';
 
 const skillSchema = z.object({
   categoryId: z.string().uuid(),
@@ -89,46 +90,44 @@ export const updateSkillStatus = async (req: Request, res: Response, next: NextF
     const userId = (req as any).user.id;
     const id = String(req.params.id);
     const { status } = skillStatusSchema.parse(req.body);
-    
-    const skill = await prisma.skill.findUnique({ 
-      where: { id },
-      include: { category: { include: { roadmap: true } } }
-    });
-    
-    if (!skill || (skill as any).category.roadmap.userId !== userId) {
-      throw new AppError('Skill not found', 404);
-    }
 
-    const wasCompleted = skill.status === 'COMPLETED';
-    const isCompleted = status === 'COMPLETED';
-    
-    const updated = await prisma.skill.update({
-      where: { id },
-      data: {
-        status: status as SkillStatus,
-        completedAt: isCompleted ? new Date() : null
+    const updated = await prisma.$transaction(async (tx) => {
+      const lockedSkills = await tx.$queryRaw<
+        Array<{ id: string; status: SkillStatus; roadmapId: string; ownerId: string }>
+      >(Prisma.sql`
+        SELECT s."id", s."status", r."id" AS "roadmapId", r."userId" AS "ownerId"
+        FROM "Skill" s
+        JOIN "Category" c ON s."categoryId" = c."id"
+        JOIN "Roadmap" r ON c."roadmapId" = r."id"
+        WHERE s."id" = ${id}
+        FOR UPDATE OF s
+      `);
+
+      const skillRow = lockedSkills[0];
+      if (!skillRow || skillRow.ownerId !== userId) {
+        throw new AppError('Skill not found', 404);
       }
-    });
 
-    // Update COUNT goals for skill completions
-    if (!wasCompleted && isCompleted) {
-      const countGoals = await prisma.goal.findMany({
-        where: { userId, status: 'ACTIVE', type: 'COUNT' }
+      const wasCompleted = skillRow.status === 'COMPLETED';
+      const isCompleted = status === 'COMPLETED';
+
+      const updatedSkill = await tx.skill.update({
+        where: { id },
+        data: {
+          status: status as SkillStatus,
+          completedAt: isCompleted ? new Date() : null,
+        },
       });
-      for (const goal of countGoals) {
-        if (!goal.roadmapId || goal.roadmapId === skill.category.roadmapId) {
-          const newCurrent = goal.currentValue + 1;
-          await prisma.goal.update({
-            where: { id: goal.id },
-            data: {
-              currentValue: newCurrent,
-              status: newCurrent >= goal.targetValue ? 'COMPLETED' : 'ACTIVE'
-            }
-          });
-        }
+
+      if (!wasCompleted && isCompleted) {
+        await reconcileCountGoalsForSkillTransition(tx, userId, skillRow.roadmapId, 1);
+      } else if (wasCompleted && !isCompleted) {
+        await reconcileCountGoalsForSkillTransition(tx, userId, skillRow.roadmapId, -1);
       }
-    }
-    
+
+      return updatedSkill;
+    });
+
     res.json({ success: true, data: updated });
   } catch (error) {
     next(error);
